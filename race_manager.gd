@@ -18,8 +18,12 @@ enum RaceState {
 	COUNTDOWN_RESPAWN,
 	RACING,
 	WRECKED,
+	WATCHING_GHOST,
 	FINISHED,
 }
+
+const GhostDroneScript = preload("res://ghost_drone.gd")
+const GHOST_SAMPLE_INTERVAL: float = 0.05 # 20 Hz snapshot recording
 
 @export var initial_countdown_seconds: float = 3.0
 @export var restart_countdown_seconds: float = 1.0
@@ -35,8 +39,7 @@ var next_gate_index: int = 0
 var total_checkpoints: int = 10
 var backup_drones: int = 3
 
-# In-memory session best times (zero disk writes):
-# Key: "%d_%d_T%d" % [track_type, seed, tech_tier] -> { "time": float, "ship_class": String }
+# In-memory fallback best times when GameState autoload is absent
 var session_best_times: Dictionary = {}
 
 var _ship: RigidBody2D = null
@@ -45,7 +48,15 @@ var _go_banner_timer: float = 0.0
 var _split_flash_timer: float = 0.0
 var _wreck_reason_text: String = ""
 var _last_finish_is_best: bool = false
+var _last_finish_rank: int = -1
 var is_paused: bool = false
+
+# Ghost recording & playback state
+var _ghost_drone: Node2D = null
+var _active_ghost_meta: Dictionary = {}
+var _watch_ghost_mode: bool = false
+var _recorded_frames: Array = []
+var _ghost_sample_accum: float = 0.0
 
 # UI Nodes (built programmatically inside this full-rect Control so scene stays lightweight)
 var _timer_panel: PanelContainer = null
@@ -66,6 +77,7 @@ var _finish_time_label: Label = null
 var _finish_details_label: Label = null
 var _finish_note_label: Label = null
 var _btn_restart: Button = null
+var _btn_race_ghost: Button = null
 var _btn_main_menu: Button = null
 
 
@@ -112,12 +124,72 @@ func _start_initial_race() -> void:
 
 
 func _on_track_generated(_seed_value: int, _spawn_pos: Vector2, _spawn_rot: float) -> void:
+	# During initial Level._ready(), Track emits track_generated before Level finishes
+	# setting up children; _start_initial_race() is already deferred to handle that safely.
+	if _ship != null and _ship.get_parent() != null and not _ship.get_parent().is_node_ready():
+		return
 	begin_race(false)
+
+
+func _clear_ghost_drone() -> void:
+	if _ghost_drone != null and is_instance_valid(_ghost_drone):
+		_ghost_drone.queue_free()
+	_ghost_drone = null
+	_active_ghost_meta = {}
+
+
+func _spawn_active_ghost() -> void:
+	_clear_ghost_drone()
+	if _ship == null or _ship.get_parent() == null:
+		return
+	var gs := get_node_or_null("/root/GameState")
+	if gs == null or not gs.has_method("get_active_ghost_record"):
+		return
+
+	var t_type: int = int(_track.active_track_type) if (_track != null and "active_track_type" in _track) else 1
+	var seed_val: int = int(_track.active_seed) if (_track != null and "active_seed" in _track) else 0
+	var league: String = str(_get_ship_build_stats().get("league", "D"))
+	var rec: Dictionary = gs.get_active_ghost_record(t_type, seed_val, league)
+	if rec.is_empty():
+		return
+
+	var ghost_file := str(rec.get("ghost_file", ""))
+	if ghost_file.is_empty():
+		return
+	var payload: Dictionary = gs.load_ghost_file(ghost_file)
+	var frames: Variant = payload.get("frames", [])
+	if not (frames is Array) or (frames as Array).is_empty():
+		return
+
+	_active_ghost_meta = rec
+	var ghost := Node2D.new()
+	ghost.name = "GhostDrone"
+	ghost.set_script(GhostDroneScript)
+	var world_parent := _ship.get_parent()
+	if world_parent.is_node_ready():
+		world_parent.add_child(ghost)
+	else:
+		world_parent.add_child.call_deferred(ghost)
+	var w_cls := int(rec.get("weight_class", payload.get("weight_class", 0)))
+	ghost.setup(w_cls, frames as Array, _watch_ghost_mode, rec)
+	_ghost_drone = ghost
+
+
+func _set_player_hud_visibility(show_player_hud: bool) -> void:
+	if _backup_drones_label != null:
+		_backup_drones_label.visible = show_player_hud
+	if _ship != null:
+		var heat_panel := _ship.get_node_or_null("TelemetryLayer/HeatGaugePanel") as CanvasItem
+		if heat_panel != null:
+			heat_panel.visible = show_player_hud
 
 
 func begin_race(is_restart: bool) -> void:
 	if _track != null and "checkpoint_count" in _track:
 		total_checkpoints = maxi(int(_track.checkpoint_count), 1)
+
+	var gs := get_node_or_null("/root/GameState")
+	_watch_ghost_mode = bool(gs.watch_ghost_mode) if (gs != null and "watch_ghost_mode" in gs) else false
 
 	next_gate_index = 0
 	race_time = 0.0
@@ -126,6 +198,9 @@ func begin_race(is_restart: bool) -> void:
 	_split_flash_timer = 0.0
 	_wreck_reason_text = ""
 	_last_finish_is_best = false
+	_last_finish_rank = -1
+	_recorded_frames.clear()
+	_ghost_sample_accum = 0.0
 
 	if _track != null and _track.has_method("set_active_checkpoint"):
 		_track.set_active_checkpoint(0)
@@ -135,12 +210,30 @@ func begin_race(is_restart: bool) -> void:
 		_ship.controls_locked = true
 		_ship.hold_at_start = true
 
-	if is_restart:
-		state = RaceState.COUNTDOWN_RESTART
-		countdown_remaining = maxf(restart_countdown_seconds, 0.2)
+	_spawn_active_ghost()
+
+	if _watch_ghost_mode and _ghost_drone != null:
+		_set_player_hud_visibility(false)
+		if _ship != null:
+			if _ship.has_method("set_spectator_hidden"):
+				_ship.set_spectator_hidden(true)
+			_ship.global_position = _ghost_drone.global_position
+			var cam := _ship.get_node_or_null("Camera2D")
+			if cam != null and cam.has_method("reset_snap"):
+				cam.reset_snap()
+		state = RaceState.WATCHING_GHOST
+		countdown_remaining = 0.0
 	else:
-		state = RaceState.COUNTDOWN_INITIAL
-		countdown_remaining = maxf(initial_countdown_seconds, 0.5)
+		_watch_ghost_mode = false
+		_set_player_hud_visibility(true)
+		if _ship != null and _ship.has_method("set_spectator_hidden"):
+			_ship.set_spectator_hidden(false)
+		if is_restart:
+			state = RaceState.COUNTDOWN_RESTART
+			countdown_remaining = maxf(restart_countdown_seconds, 0.2)
+		else:
+			state = RaceState.COUNTDOWN_INITIAL
+			countdown_remaining = maxf(initial_countdown_seconds, 0.5)
 
 	if _finish_panel != null:
 		_finish_panel.visible = false
@@ -243,10 +336,13 @@ func _process(delta: float) -> void:
 				if _ship != null:
 					_ship.controls_locked = false
 					_ship.hold_at_start = false
+					if _ship.has_method("get_ghost_snapshot"):
+						_recorded_frames.append(_ship.get_ghost_snapshot(0.0, true))
 
 		RaceState.COUNTDOWN_RESPAWN:
 			# Race clock keeps running continuously through checkpoint respawns & camera swoop
 			race_time += delta
+			_step_ghost_and_recorder(delta)
 			countdown_remaining -= delta
 			if countdown_remaining <= 0.0:
 				countdown_remaining = 0.0
@@ -258,15 +354,43 @@ func _process(delta: float) -> void:
 
 		RaceState.RACING:
 			race_time += delta
+			_step_ghost_and_recorder(delta)
 
 		RaceState.WRECKED:
 			# Never auto-respawn; race timer continues running until player manually respawns or restarts
 			race_time += delta
+			_step_ghost_and_recorder(delta)
+
+		RaceState.WATCHING_GHOST:
+			race_time += delta
+			if _ghost_drone != null and is_instance_valid(_ghost_drone):
+				var finished_replay: bool = bool(_ghost_drone.sample_at_time(race_time))
+				if _ship != null:
+					_ship.global_position = _ghost_drone.global_position
+				if finished_replay:
+					_complete_ghost_replay()
+			else:
+				_complete_ghost_replay()
 
 		RaceState.FINISHED:
 			pass
 
 	_update_hud()
+
+
+func _step_ghost_and_recorder(delta: float) -> void:
+	if _ghost_drone != null and is_instance_valid(_ghost_drone):
+		_ghost_drone.sample_at_time(race_time)
+	if _ship != null and _ship.has_method("get_ghost_snapshot"):
+		_ghost_sample_accum += delta
+		if _ghost_sample_accum >= GHOST_SAMPLE_INTERVAL:
+			_ghost_sample_accum = fmod(_ghost_sample_accum, GHOST_SAMPLE_INTERVAL)
+			_recorded_frames.append(_ship.get_ghost_snapshot(race_time, false))
+
+
+func _complete_ghost_replay() -> void:
+	state = RaceState.FINISHED
+	_show_finish_overlay("")
 
 
 func respawn_at_last_checkpoint() -> bool:
@@ -292,6 +416,8 @@ func respawn_at_last_checkpoint() -> bool:
 
 	_ship.controls_locked = true
 	_ship.hold_at_start = true
+	if _ship.has_method("get_ghost_snapshot"):
+		_recorded_frames.append(_ship.get_ghost_snapshot(race_time, true))
 	_wreck_reason_text = ""
 	_go_banner_timer = 0.0
 	_split_flash_timer = 0.0
@@ -381,12 +507,16 @@ func _complete_race() -> void:
 	var ship_class := _get_ship_weight_class_label()
 	var delta_str := ""
 
+	if _ship != null and _ship.has_method("get_ghost_snapshot"):
+		_recorded_frames.append(_ship.get_ghost_snapshot(race_time, false))
+
 	var gs := get_node_or_null("/root/GameState")
 	if gs != null and gs.has_method("record_run_time_for_league"):
 		var res: Dictionary = gs.record_run_time_for_league(
-			t_type, seed_val, league, pi, weight_idx, build_code, race_time
+			t_type, seed_val, league, pi, weight_idx, build_code, race_time, _recorded_frames
 		)
 		_last_finish_is_best = bool(res["is_new_best"])
+		_last_finish_rank = int(res.get("rank", -1))
 		var prev_time: float = float(res["prev_time"])
 		if _last_finish_is_best:
 			if prev_time < INF:
@@ -400,6 +530,7 @@ func _complete_race() -> void:
 		var prev_time: float = float(prev_record.get("time", INF))
 		if race_time < prev_time:
 			_last_finish_is_best = true
+			_last_finish_rank = 1
 			if prev_time < INF:
 				delta_str = " (-%s)" % format_time(prev_time - race_time)
 			session_best_times[key] = {
@@ -411,6 +542,7 @@ func _complete_race() -> void:
 			}
 		else:
 			_last_finish_is_best = false
+			_last_finish_rank = -1
 			delta_str = " (+%s)" % format_time(race_time - prev_time)
 
 	_show_finish_overlay(delta_str)
@@ -429,6 +561,45 @@ func _get_active_best_record() -> Dictionary:
 func _show_finish_overlay(delta_str: String) -> void:
 	if _finish_panel == null:
 		return
+
+	var gs := get_node_or_null("/root/GameState")
+	var track_label := ""
+	if gs != null and bool(gs.launched_from_menu):
+		track_label = str(gs.get_active_track_info()["name"])
+	elif _track != null and _track.has_method("get_track_type_label"):
+		track_label = _track.get_track_type_label()
+	else:
+		track_label = "Track"
+	var seed_val: int = int(_track.active_seed) if (_track != null and "active_seed" in _track) else 0
+
+	if _watch_ghost_mode:
+		var g_time := float(_active_ghost_meta.get("time", race_time))
+		var g_cls := str(_active_ghost_meta.get("ship_class", "Ghost"))
+		var g_code := str(_active_ghost_meta.get("build_code", ""))
+		var g_lg := str(_active_ghost_meta.get("league", "D"))
+		var g_pi := int(_active_ghost_meta.get("pi", 100))
+		_finish_title_label.text = "GHOST REPLAY COMPLETE"
+		_finish_title_label.add_theme_color_override("font_color", Color(0.40, 0.92, 1.0, 1.0))
+		_finish_time_label.text = format_time(g_time)
+		_finish_details_label.text = (
+			"%s  #%d\n"
+			+ "Ghost: %s [%s]  —  %s %d"
+		) % [track_label, seed_val, g_cls, g_code, g_lg, g_pi]
+		if _btn_restart != null:
+			_btn_restart.text = "Replay Ghost"
+		if _btn_race_ghost != null:
+			_btn_race_ghost.visible = true
+		_finish_note_label.text = ""
+		_finish_panel.visible = true
+		if _btn_restart != null:
+			_btn_restart.grab_focus()
+		return
+
+	if _btn_restart != null:
+		_btn_restart.text = "Restart"
+	if _btn_race_ghost != null:
+		_btn_race_ghost.visible = false
+
 	var build_stats := _get_ship_build_stats()
 	var league: String = str(build_stats.get("league", "D"))
 	var pi: int = int(build_stats.get("pi", 100))
@@ -440,27 +611,21 @@ func _show_finish_overlay(delta_str: String) -> void:
 	var best_suffix := (" [%s]" % best_code) if not best_code.is_empty() else ""
 
 	if _last_finish_is_best:
-		_finish_title_label.text = "FINISH — NEW %s LEAGUE BEST!" % league
+		_finish_title_label.text = "FINISH — NEW #1 %s LEAGUE BEST!" % league
 		_finish_title_label.add_theme_color_override("font_color", Color(0.35, 1.0, 0.65, 1.0))
+	elif _last_finish_rank > 1 and _last_finish_rank <= 10:
+		_finish_title_label.text = "FINISH — NEW TOP 10 (#%d)!" % _last_finish_rank
+		_finish_title_label.add_theme_color_override("font_color", Color(0.55, 0.92, 1.0, 1.0))
 	else:
 		_finish_title_label.text = "FINISH!"
 		_finish_title_label.add_theme_color_override("font_color", Color(0.85, 0.96, 1.0, 1.0))
 
 	_finish_time_label.text = "%s%s" % [format_time(race_time), delta_str]
-	var gs := get_node_or_null("/root/GameState")
-	var track_label := ""
-	if gs != null and bool(gs.launched_from_menu):
-		track_label = str(gs.get_active_track_info()["name"])
-	elif _track != null and _track.has_method("get_track_type_label"):
-		track_label = _track.get_track_type_label()
-	else:
-		track_label = "Track"
-	var seed_val: int = int(_track.active_seed) if (_track != null and "active_seed" in _track) else 0
 	var code_tag := (" [%s]" % code) if not code.is_empty() else ""
 	_finish_details_label.text = (
 		"%s  #%d\n"
 		+ "Drone: %s%s  —  %s %d\n"
-		+ "Session Best (%s League): %s (%s%s)"
+		+ "Best (%s League): %s (%s%s)"
 	) % [
 		track_label,
 		seed_val,
@@ -480,6 +645,14 @@ func _show_finish_overlay(delta_str: String) -> void:
 		_btn_restart.grab_focus()
 
 
+func _on_race_ghost_pressed() -> void:
+	var gs := get_node_or_null("/root/GameState")
+	if gs != null:
+		gs.watch_ghost_mode = false
+		gs.ghost_enabled = true
+	begin_race(true)
+
+
 func _on_restart_pressed() -> void:
 	begin_race(true)
 
@@ -489,6 +662,7 @@ func _on_main_menu_pressed() -> void:
 	get_tree().paused = false
 	var gs := get_node_or_null("/root/GameState")
 	if gs != null:
+		gs.watch_ghost_mode = false
 		gs.skip_title_screen = true
 	if ResourceLoader.exists("res://main_menu.tscn"):
 		get_tree().change_scene_to_file("res://main_menu.tscn")
@@ -554,21 +728,28 @@ func _update_hud() -> void:
 		_timer_label.text = format_time(race_time)
 
 	if _status_label != null:
-		var cp_text := (
-			"FINISH ARMED"
-			if next_gate_index >= total_checkpoints
-			else "CP %d / %d" % [next_gate_index, total_checkpoints]
-		)
-		var build_stats := _get_ship_build_stats()
-		var league: String = str(build_stats.get("league", "D"))
-		var pi: int = int(build_stats.get("pi", 100))
-		var best_rec: Dictionary = _get_active_best_record()
-		var best_text := (
-			"BEST (%s): %s" % [league, format_time(float(best_rec["time"]))]
-			if not best_rec.is_empty()
-			else "BEST (%s): --:--.--" % league
-		)
-		_status_label.text = "%s   |   %s %d   |   %s" % [cp_text, league, pi, best_text]
+		if _watch_ghost_mode:
+			var g_cls := str(_active_ghost_meta.get("ship_class", "Ghost"))
+			var g_code := str(_active_ghost_meta.get("build_code", ""))
+			var g_lg := str(_active_ghost_meta.get("league", "D"))
+			var g_time := float(_active_ghost_meta.get("time", 0.0))
+			_status_label.text = "GHOST REPLAY  |  %s [%s] (%s)  |  TARGET %s" % [g_cls, g_code, g_lg, format_time(g_time)]
+		else:
+			var cp_text := (
+				"FINISH ARMED"
+				if next_gate_index >= total_checkpoints
+				else "CP %d / %d" % [next_gate_index, total_checkpoints]
+			)
+			var build_stats := _get_ship_build_stats()
+			var league: String = str(build_stats.get("league", "D"))
+			var pi: int = int(build_stats.get("pi", 100))
+			var best_rec: Dictionary = _get_active_best_record()
+			var best_text := (
+				"BEST (%s): %s" % [league, format_time(float(best_rec["time"]))]
+				if not best_rec.is_empty()
+				else "BEST (%s): --:--.--" % league
+			)
+			_status_label.text = "%s   |   %s %d   |   %s" % [cp_text, league, pi, best_text]
 
 	if _backup_drones_label != null:
 		_backup_drones_label.text = "Backup Drones: %d" % backup_drones
@@ -828,13 +1009,20 @@ func _build_ui() -> void:
 
 	_btn_restart = Button.new()
 	_btn_restart.text = "Restart"
-	_btn_restart.custom_minimum_size = Vector2(150.0, 42.0)
+	_btn_restart.custom_minimum_size = Vector2(140.0, 42.0)
 	_btn_restart.pressed.connect(_on_restart_pressed)
 	btn_row.add_child(_btn_restart)
 
+	_btn_race_ghost = Button.new()
+	_btn_race_ghost.text = "Race vs. Ghost"
+	_btn_race_ghost.custom_minimum_size = Vector2(150.0, 42.0)
+	_btn_race_ghost.visible = false
+	_btn_race_ghost.pressed.connect(_on_race_ghost_pressed)
+	btn_row.add_child(_btn_race_ghost)
+
 	_btn_main_menu = Button.new()
 	_btn_main_menu.text = "Main Menu"
-	_btn_main_menu.custom_minimum_size = Vector2(150.0, 42.0)
+	_btn_main_menu.custom_minimum_size = Vector2(140.0, 42.0)
 	_btn_main_menu.pressed.connect(_on_main_menu_pressed)
 	btn_row.add_child(_btn_main_menu)
 

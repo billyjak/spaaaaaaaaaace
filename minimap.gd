@@ -5,6 +5,7 @@ extends Control
 @export var wall_width: float = 1.6
 @export var start_line_color: Color = Color(0.35, 1.0, 0.55, 0.95)
 @export var ship_color: Color = Color(1.0, 0.32, 0.32, 1.0)
+@export var ghost_color: Color = Color(0.32, 0.94, 1.0, 0.85)
 @export var ship_marker_size: float = 7.5
 @export var show_flip_burn_projection: bool = false
 @export var flip_drift_color: Color = Color(1.0, 0.68, 0.2, 0.85)
@@ -156,8 +157,22 @@ func _draw() -> void:
 			else:
 				draw_circle(flip_clamped, 3.0, flip_drift_color)
 
-	# Directional ship marker (chevron pointing along ship nose Vector2.UP rotated by ship.global_rotation)
-	if _ship != null:
+	# Ghost chevron (drawn beneath player chevron when a ghost drone is active)
+	var level_root: Node = _ship.get_parent() if _ship != null else null
+	var ghost_node := level_root.get_node_or_null("GhostDrone") as Node2D if level_root != null else null
+	if ghost_node != null and ghost_node.visible:
+		var g_pos := world_to_minimap(ghost_node.global_position)
+		var g_rot := ghost_node.global_rotation
+		var gs := ship_marker_size * 0.95
+		var g_nose := g_pos + Vector2(0.0, -gs).rotated(g_rot)
+		var g_port := g_pos + Vector2(-gs * 0.65, gs * 0.7).rotated(g_rot)
+		var g_tail := g_pos + Vector2(0.0, gs * 0.25).rotated(g_rot)
+		var g_stbd := g_pos + Vector2(gs * 0.65, gs * 0.7).rotated(g_rot)
+		draw_colored_polygon(PackedVector2Array([g_nose, g_stbd, g_tail, g_port]), ghost_color)
+
+	# Directional ship marker (hidden while spectating a ghost replay)
+	var ship_hidden: bool = (_ship != null and "_spectator_hidden" in _ship and bool(_ship._spectator_hidden))
+	if _ship != null and not ship_hidden:
 		var ship_pos := world_to_minimap(_ship.global_position)
 		var rot := _ship.global_rotation
 		var s := ship_marker_size

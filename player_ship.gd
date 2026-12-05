@@ -156,6 +156,8 @@ var _dry_mass: float = 0.0
 var _inertia_si: float = 1.0
 var _current_max_thrust_n: float = 0.0
 var _current_applied_thrust_n: float = 0.0
+var _last_active_throttle: float = 0.0
+var _spectator_hidden: bool = false
 var _current_fuel_burn_rate: float = 0.0
 var _current_rcs_burn_rate: float = 0.0
 var _current_rcs_nozzle_thrust_n: float = 0.0
@@ -585,6 +587,55 @@ func get_flip_and_burn_projection() -> Dictionary:
 		"flip_end_world": flip_end_world,
 		"stop_world": stop_world,
 	}
+
+
+func set_spectator_hidden(hidden: bool) -> void:
+	_spectator_hidden = hidden
+	if hidden:
+		controls_locked = true
+		hold_at_start = true
+		linear_velocity = Vector2.ZERO
+		angular_velocity = 0.0
+		collision_layer = 0
+		collision_mask = 0
+		contact_monitor = false
+		if _active_hull_node != null and is_instance_valid(_active_hull_node):
+			_active_hull_node.visible = false
+	else:
+		collision_layer = _default_collision_layer
+		collision_mask = _default_collision_mask
+		contact_monitor = true
+		if _active_hull_node != null and is_instance_valid(_active_hull_node):
+			_active_hull_node.visible = true
+
+
+func get_ghost_snapshot(t: float, teleported: bool = false) -> Array:
+	var rcs_mask := 0
+	for i in _rcs_nozzles.size():
+		var n: Node2D = _rcs_nozzles[i]["node"]
+		if is_instance_valid(n) and n.visible:
+			rcs_mask |= (1 << i)
+
+	var parts_mask := 0
+	var std_names: PackedStringArray = [
+		"FuelTank", "Transmitter", "MainEngine", "TrussNE", "TrussSE", "TrussSW", "TrussNW"
+	]
+	for entry in _modular_parts:
+		var idx := std_names.find(String(entry["name"]))
+		if idx >= 0:
+			parts_mask |= (1 << idx)
+
+	return [
+		t,
+		global_position.x,
+		global_position.y,
+		global_rotation,
+		_last_active_throttle,
+		1 if is_overburning else 0,
+		rcs_mask,
+		parts_mask,
+		1 if teleported else 0,
+	]
 
 
 func place_at_spawn(
@@ -2104,6 +2155,7 @@ func _physics_process(delta: float) -> void:
 		_step_centripetal_stress()
 
 	_step_wreck_z_drift(delta)
+	_last_active_throttle = active_throttle
 	_update_exhaust_visual(active_throttle, is_overburning)
 	_update_rcs_visuals(applied_rcs_throttles, delta)
 	_update_telemetry()

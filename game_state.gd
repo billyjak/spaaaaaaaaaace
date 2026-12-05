@@ -106,6 +106,8 @@ const PRESET_TRACKS: Array[Dictionary] = [
 ]
 
 const RANDOM_TRACK_INDEX: int = 5
+const RECORDS_VERSION: int = 1
+const MAX_LEADERBOARD_ENTRIES: int = 10
 
 # Active selections
 signal telemetry_visibility_changed(is_visible: bool)
@@ -125,8 +127,17 @@ var skip_title_screen: bool = false
 var show_telemetry: bool = false
 var control_style: int = ControlStyle.POINT
 
-# In-memory session best times keyed by "<track_id>_L<league>" ->
-#   { "time": float, "weight_class": int, "ship_class": String, "build_code": String, "pi": int, "league": String }
+# Ghost & Replay state
+var ghost_enabled: bool = true
+var watch_ghost_mode: bool = false
+# Explicit ghost record chosen by user in Top-10 menu; if empty, auto-picks #1 PB for (track, league)
+var selected_ghost_record: Dictionary = {}
+
+# Persistent Top-10 Leaderboard (saved atomically to storage_root + "records.json"):
+#   track_records[track_id][league] -> Array[Dictionary] (up to 10 entries sorted fastest-first)
+var storage_root: String = "user://"
+var track_records: Dictionary = {}
+# Legacy alias kept populated for #1 entries
 var session_best_times: Dictionary = {}
 
 var _rng := RandomNumberGenerator.new()
@@ -140,6 +151,7 @@ func _ready() -> void:
 	_ensure_ui_gamepad_binds()
 	reroll_random_track()
 	_ensure_global_bounds()
+	load_records()
 
 
 func _ensure_ui_gamepad_binds() -> void:
@@ -228,23 +240,202 @@ func get_active_track_info() -> Dictionary:
 
 
 # ---------------------------------------------------------------------------
-# Per-League Session Best Records (Track + League: D / C / B / A / S / X)
+# Persistent Top-10 Per-Track Per-League Leaderboard & Compressed Ghost Storage
 # ---------------------------------------------------------------------------
-func get_league_record_key(track_index: int, league: String) -> String:
+func _records_file_path() -> String:
+	return storage_root.path_join("records.json")
+
+
+func _ghosts_dir_path() -> String:
+	return storage_root.path_join("ghosts")
+
+
+func set_storage_root(new_root: String, reload: bool = true) -> void:
+	storage_root = new_root
+	if not storage_root.ends_with("/"):
+		storage_root += "/"
+	if reload:
+		load_records()
+
+
+func load_records() -> void:
+	track_records.clear()
+	session_best_times.clear()
+	var path := _records_file_path()
+	if not FileAccess.file_exists(path):
+		return
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return
+	var parsed: Variant = JSON.parse_string(f.get_as_text())
+	f.close()
+	if not (parsed is Dictionary):
+		return
+	var root_dict: Dictionary = parsed
+	var recs: Variant = root_dict.get("records", {})
+	if not (recs is Dictionary):
+		return
+	for track_id in (recs as Dictionary).keys():
+		var leagues_raw: Variant = (recs as Dictionary)[track_id]
+		if not (leagues_raw is Dictionary):
+			continue
+		var clean_leagues: Dictionary = {}
+		for lg in (leagues_raw as Dictionary).keys():
+			var list_raw: Variant = (leagues_raw as Dictionary)[lg]
+			if not (list_raw is Array):
+				continue
+			var clean_list: Array[Dictionary] = []
+			for item in (list_raw as Array):
+				if item is Dictionary and item.has("time"):
+					clean_list.append(item as Dictionary)
+			clean_list.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a["time"]) < float(b["time"]))
+			if clean_list.size() > MAX_LEADERBOARD_ENTRIES:
+				clean_list.resize(MAX_LEADERBOARD_ENTRIES)
+			clean_leagues[String(lg).to_upper()] = clean_list
+			if not clean_list.is_empty():
+				session_best_times["%s_L%s" % [String(track_id), String(lg).to_upper()]] = clean_list[0]
+		track_records[String(track_id)] = clean_leagues
+
+
+func save_records() -> bool:
+	var dir_err := DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(storage_root))
+	if dir_err != OK and dir_err != ERR_ALREADY_EXISTS:
+		push_warning("SPAAAAAAAAAACE: could not create save dir %s (err=%d)" % [storage_root, dir_err])
+
+	var payload := {
+		"version": RECORDS_VERSION,
+		"records": track_records,
+	}
+	var json_str := JSON.stringify(payload, "\t")
+	var final_path := _records_file_path()
+	var tmp_path := final_path + ".tmp"
+
+	var f := FileAccess.open(tmp_path, FileAccess.WRITE)
+	if f == null:
+		push_warning("SPAAAAAAAAAACE: failed to open %s for writing" % tmp_path)
+		return false
+	f.store_string(json_str)
+	f.flush()
+	f.close()
+
+	var abs_tmp := ProjectSettings.globalize_path(tmp_path)
+	var abs_final := ProjectSettings.globalize_path(final_path)
+	var rename_err := DirAccess.rename_absolute(abs_tmp, abs_final)
+	if rename_err != OK:
+		# Fallback direct write if rename fails on an exotic filesystem
+		var f2 := FileAccess.open(final_path, FileAccess.WRITE)
+		if f2 == null:
+			return false
+		f2.store_string(json_str)
+		f2.close()
+	return true
+
+
+func save_ghost_file(ghost_rel_path: String, ghost_payload: Dictionary) -> bool:
+	if ghost_rel_path.is_empty():
+		return false
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(_ghosts_dir_path()))
+	var full_path := storage_root.path_join(ghost_rel_path)
+	var f := FileAccess.open_compressed(full_path, FileAccess.WRITE, FileAccess.COMPRESSION_ZSTD)
+	if f == null:
+		f = FileAccess.open(full_path, FileAccess.WRITE)
+	if f == null:
+		return false
+	f.store_var(ghost_payload, false)
+	f.flush()
+	f.close()
+	return true
+
+
+func load_ghost_file(ghost_rel_path: String) -> Dictionary:
+	if ghost_rel_path.is_empty():
+		return {}
+	var full_path := storage_root.path_join(ghost_rel_path)
+	if not FileAccess.file_exists(full_path):
+		return {}
+	var f := FileAccess.open_compressed(full_path, FileAccess.READ, FileAccess.COMPRESSION_ZSTD)
+	if f == null:
+		f = FileAccess.open(full_path, FileAccess.READ)
+	if f == null:
+		return {}
+	var data: Variant = f.get_var(false)
+	f.close()
+	return data as Dictionary if data is Dictionary else {}
+
+
+func delete_ghost_file(ghost_rel_path: String) -> void:
+	if ghost_rel_path.is_empty():
+		return
+	var abs_path := ProjectSettings.globalize_path(storage_root.path_join(ghost_rel_path))
+	if FileAccess.file_exists(abs_path):
+		DirAccess.remove_absolute(abs_path)
+
+
+func get_track_id(track_index: int) -> String:
 	var info := get_track_info(track_index)
-	return "%s_L%s" % [str(info["id"]), league.to_upper()]
+	if bool(info.get("is_random", false)):
+		return "random_%d_%d" % [int(info["track_type"]), int(info["seed"])]
+	return str(info["id"])
+
+
+func get_track_id_for_seed(track_type: int, seed_val: int) -> String:
+	for p in PRESET_TRACKS:
+		if int(p["track_type"]) == track_type and int(p["seed"]) == seed_val:
+			return str(p["id"])
+	return "random_%d_%d" % [track_type, seed_val]
+
+
+func get_league_record_key(track_index: int, league: String) -> String:
+	return "%s_L%s" % [get_track_id(track_index), league.to_upper()]
 
 
 func get_league_record_key_for_seed(track_type: int, seed_val: int, league: String) -> String:
-	for p in PRESET_TRACKS:
-		if int(p["track_type"]) == track_type and int(p["seed"]) == seed_val:
-			return "%s_L%s" % [str(p["id"]), league.to_upper()]
-	return "random_%d_%d_L%s" % [track_type, seed_val, league.to_upper()]
+	return "%s_L%s" % [get_track_id_for_seed(track_type, seed_val), league.to_upper()]
+
+
+func get_top_records_for_track_id(track_id: String, league: String) -> Array[Dictionary]:
+	var lg := league.to_upper()
+	var t_dict: Dictionary = track_records.get(track_id, {})
+	var raw_list: Variant = t_dict.get(lg, [])
+	var out: Array[Dictionary] = []
+	if raw_list is Array:
+		for item in (raw_list as Array):
+			if item is Dictionary:
+				out.append(item as Dictionary)
+	return out
+
+
+func get_top_records_for_league(track_index: int, league: String) -> Array[Dictionary]:
+	return get_top_records_for_track_id(get_track_id(track_index), league)
 
 
 func get_best_time_for_league(track_index: int, league: String) -> Dictionary:
-	var key := get_league_record_key(track_index, league)
-	return session_best_times.get(key, {})
+	var top := get_top_records_for_league(track_index, league)
+	return top[0] if not top.is_empty() else {}
+
+
+func get_best_for_active_league(track_type: int, seed_val: int, league: String) -> Dictionary:
+	var tid := get_track_id(selected_track_index) if launched_from_menu else get_track_id_for_seed(track_type, seed_val)
+	var top := get_top_records_for_track_id(tid, league)
+	return top[0] if not top.is_empty() else {}
+
+
+func get_active_ghost_record(track_type: int, seed_val: int, league: String) -> Dictionary:
+	var tid := get_track_id(selected_track_index) if launched_from_menu else get_track_id_for_seed(track_type, seed_val)
+	# Watch Ghost mode or explicit selection uses selected_ghost_record directly if matching
+	if not selected_ghost_record.is_empty():
+		var sel_tid := str(selected_ghost_record.get("track_id", tid))
+		var sel_lg := str(selected_ghost_record.get("league", league)).to_upper()
+		if watch_ghost_mode or (sel_tid == tid and sel_lg == league.to_upper()):
+			return selected_ghost_record
+	if not ghost_enabled:
+		return {}
+	# Default: race against #1 PB ghost for this (track, league)
+	var top := get_top_records_for_track_id(tid, league)
+	for rec in top:
+		if not str(rec.get("ghost_file", "")).is_empty():
+			return rec
+	return {}
 
 
 func record_run_time_for_league(
@@ -254,40 +445,83 @@ func record_run_time_for_league(
 	pi: int,
 	weight_class: int,
 	build_code: String,
-	run_time: float
+	run_time: float,
+	ghost_frames: Array = []
 ) -> Dictionary:
-	var key := (
-		get_league_record_key(selected_track_index, league)
-		if launched_from_menu
-		else get_league_record_key_for_seed(track_type, seed_val, league)
-	)
-	var prev: Dictionary = session_best_times.get(key, {})
-	var prev_time: float = float(prev.get("time", INF))
+	var tid := get_track_id(selected_track_index) if launched_from_menu else get_track_id_for_seed(track_type, seed_val)
+	var lg := league.to_upper()
+	var top := get_top_records_for_track_id(tid, lg)
+	var prev_best_time: float = float(top[0]["time"]) if not top.is_empty() else INF
+
+	var stamp := Time.get_datetime_string_from_system(true)
+	var uniq_id := "%s_%s_%d_%04d" % [tid, lg, Time.get_ticks_usec(), _rng.randi_range(0, 9999)]
 	var cls_name := SIZE_SHORT_NAMES[clampi(weight_class, 0, 2)]
-	var is_new_best := run_time < prev_time
-	if is_new_best:
-		session_best_times[key] = {
-			"time": run_time,
+	var ghost_rel := ("ghosts/%s.bin" % uniq_id) if not ghost_frames.is_empty() else ""
+
+	var new_entry := {
+		"id": uniq_id,
+		"track_id": tid,
+		"track_type": track_type,
+		"seed": seed_val,
+		"time": run_time,
+		"weight_class": clampi(weight_class, 0, 2),
+		"ship_class": cls_name,
+		"build_code": build_code,
+		"pi": pi,
+		"league": lg,
+		"ghost_file": ghost_rel,
+		"updated_at": stamp,
+	}
+
+	top.append(new_entry)
+	top.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a["time"]) < float(b["time"]))
+
+	var rank := -1
+	for i in top.size():
+		if str(top[i].get("id", "")) == uniq_id:
+			rank = i + 1
+			break
+
+	var made_top_10 := rank > 0 and rank <= MAX_LEADERBOARD_ENTRIES
+	if made_top_10 and not ghost_rel.is_empty():
+		save_ghost_file(ghost_rel, {
+			"version": RECORDS_VERSION,
+			"track_id": tid,
+			"track_type": track_type,
+			"seed": seed_val,
+			"league": lg,
+			"pi": pi,
 			"weight_class": clampi(weight_class, 0, 2),
 			"ship_class": cls_name,
 			"build_code": build_code,
-			"pi": pi,
-			"league": league,
-		}
+			"time": run_time,
+			"frames": ghost_frames,
+		})
+
+	# Prune entries past Top 10 and remove any orphaned ghost files
+	while top.size() > MAX_LEADERBOARD_ENTRIES:
+		var dropped: Dictionary = top.pop_back()
+		var dropped_ghost := str(dropped.get("ghost_file", ""))
+		if not dropped_ghost.is_empty() and str(dropped.get("id", "")) != uniq_id:
+			delete_ghost_file(dropped_ghost)
+
+	if not track_records.has(tid):
+		track_records[tid] = {}
+	(track_records[tid] as Dictionary)[lg] = top
+	if not top.is_empty():
+		session_best_times["%s_L%s" % [tid, lg]] = top[0]
+
+	if made_top_10:
+		save_records()
+
 	return {
-		"is_new_best": is_new_best,
-		"prev_time": prev_time,
-		"best": session_best_times[key],
+		"is_new_best": rank == 1,
+		"made_top_10": made_top_10,
+		"rank": rank if made_top_10 else -1,
+		"prev_time": prev_best_time,
+		"best": top[0] if not top.is_empty() else new_entry,
+		"entry": new_entry,
 	}
-
-
-func get_best_for_active_league(track_type: int, seed_val: int, league: String) -> Dictionary:
-	var key := (
-		get_league_record_key(selected_track_index, league)
-		if launched_from_menu
-		else get_league_record_key_for_seed(track_type, seed_val, league)
-	)
-	return session_best_times.get(key, {})
 
 
 # ---------------------------------------------------------------------------
