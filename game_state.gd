@@ -106,8 +106,35 @@ const PRESET_TRACKS: Array[Dictionary] = [
 ]
 
 const RANDOM_TRACK_INDEX: int = 5
-const RECORDS_VERSION: int = 1
-const MAX_LEADERBOARD_ENTRIES: int = 10
+const GAME_VERSION: String = "0.2.0"
+const RECORD_SCHEMA_VERSION: int = 2
+const MIN_COMPATIBLE_SCHEMA_VERSION: int = 2
+const PHYSICS_VERSION: int = 1
+const MIN_COMPATIBLE_PHYSICS_VERSION: int = 1
+const DEFAULT_TRACK_REV: int = 1
+const TRACK_REVISIONS: Dictionary = {
+	"preset_helios": 1,
+	"preset_lagrange": 1,
+	"preset_kepler": 1,
+	"preset_kessler": 1,
+	"preset_kuiper": 1,
+}
+const TRACK_MIN_COMPATIBLE_REVISIONS: Dictionary = {
+	"preset_helios": 1,
+	"preset_lagrange": 1,
+	"preset_kepler": 1,
+	"preset_kessler": 1,
+	"preset_kuiper": 1,
+}
+const RECORDS_VERSION: int = RECORD_SCHEMA_VERSION
+const MAX_LEADERBOARD_ENTRIES: int = 50
+
+enum ChallengeMode {
+	DEFAULT_PB = 0,
+	RACE_GHOST = 1,
+	RACE_TIME = 2,
+	WATCH_GHOST = 3,
+}
 
 # Active selections
 signal telemetry_visibility_changed(is_visible: bool)
@@ -127,16 +154,18 @@ var skip_title_screen: bool = false
 var show_telemetry: bool = false
 var control_style: int = ControlStyle.POINT
 
-# Ghost & Replay state
-var ghost_enabled: bool = true
+# Ghost, Time Challenge & Replay state
+var challenge_mode: int = ChallengeMode.DEFAULT_PB
+var ghost_enabled: bool = false
 var watch_ghost_mode: bool = false
-# Explicit ghost record chosen by user in Top-10 menu; if empty, auto-picks #1 PB for (track, league)
+# Explicit leaderboard record chosen by user (supports cross-league challenges); empty = #1 PB of flown league
 var selected_ghost_record: Dictionary = {}
 
-# Persistent Top-10 Leaderboard (saved atomically to storage_root + "records.json"):
-#   track_records[track_id][league] -> Array[Dictionary] (up to 10 entries sorted fastest-first)
+# Persistent Per-Track Per-League Leaderboard (saved atomically to storage_root + "records.json"):
+#   track_records[track_id][league] -> Array[Dictionary] (up to 50 entries sorted fastest-first)
 var storage_root: String = "user://"
 var track_records: Dictionary = {}
+var last_archived_count: int = 0
 # Legacy alias kept populated for #1 entries
 var session_best_times: Dictionary = {}
 
@@ -240,14 +269,96 @@ func get_active_track_info() -> Dictionary:
 
 
 # ---------------------------------------------------------------------------
-# Persistent Top-10 Per-Track Per-League Leaderboard & Compressed Ghost Storage
+# Persistent Per-Track Per-League Leaderboard, Versioning & Compressed Ghosts
 # ---------------------------------------------------------------------------
 func _records_file_path() -> String:
 	return storage_root.path_join("records.json")
 
 
+func _records_archive_path() -> String:
+	return storage_root.path_join("records_archive.json")
+
+
 func _ghosts_dir_path() -> String:
 	return storage_root.path_join("ghosts")
+
+
+func _ghosts_archive_dir_path() -> String:
+	return storage_root.path_join("ghosts_archive")
+
+
+func get_track_rev(track_id: String) -> int:
+	return int(TRACK_REVISIONS.get(track_id, DEFAULT_TRACK_REV))
+
+
+func get_min_compatible_track_rev(track_id: String) -> int:
+	return int(TRACK_MIN_COMPATIBLE_REVISIONS.get(track_id, DEFAULT_TRACK_REV))
+
+
+func get_record_incompatibility_reason(rec: Dictionary, track_id_hint: String = "", file_schema_version: int = 1) -> String:
+	var schema_v: int = int(rec.get("record_schema_version", file_schema_version))
+	if schema_v < MIN_COMPATIBLE_SCHEMA_VERSION:
+		return "schema_v%d_below_v%d" % [schema_v, MIN_COMPATIBLE_SCHEMA_VERSION]
+	var phys_v: int = int(rec.get("physics_version", 0))
+	if phys_v < MIN_COMPATIBLE_PHYSICS_VERSION:
+		return "physics_v%d_below_v%d" % [phys_v, MIN_COMPATIBLE_PHYSICS_VERSION]
+	var tid: String = str(rec.get("track_id", track_id_hint))
+	var t_rev: int = int(rec.get("track_rev", 0))
+	var min_rev: int = get_min_compatible_track_rev(tid)
+	if t_rev < min_rev:
+		return "track_rev_%d_below_%d" % [t_rev, min_rev]
+	var splits: Variant = rec.get("checkpoint_splits", null)
+	if not (splits is Array) or (splits as Array).is_empty():
+		return "missing_checkpoint_splits"
+	return ""
+
+
+func is_record_compatible(rec: Dictionary, track_id_hint: String = "", file_schema_version: int = 1) -> bool:
+	return get_record_incompatibility_reason(rec, track_id_hint, file_schema_version).is_empty()
+
+
+func clear_challenge() -> void:
+	challenge_mode = ChallengeMode.DEFAULT_PB
+	watch_ghost_mode = false
+	ghost_enabled = false
+	selected_ghost_record = {}
+
+
+func set_challenge_race_ghost(rec: Dictionary) -> void:
+	challenge_mode = ChallengeMode.RACE_GHOST
+	watch_ghost_mode = false
+	ghost_enabled = true
+	selected_ghost_record = rec.duplicate(true)
+
+
+func set_challenge_race_time(rec: Dictionary) -> void:
+	challenge_mode = ChallengeMode.RACE_TIME
+	watch_ghost_mode = false
+	ghost_enabled = false
+	selected_ghost_record = rec.duplicate(true)
+
+
+func set_challenge_watch_ghost(rec: Dictionary) -> void:
+	challenge_mode = ChallengeMode.WATCH_GHOST
+	watch_ghost_mode = true
+	ghost_enabled = true
+	selected_ghost_record = rec.duplicate(true)
+
+
+func get_challenge_summary_text() -> String:
+	if selected_ghost_record.is_empty():
+		return ""
+	var t_str := format_time_ms(float(selected_ghost_record.get("time", 0.0)))
+	var lg := str(selected_ghost_record.get("league", "?"))
+	var code := str(selected_ghost_record.get("build_code", "----"))
+	match challenge_mode:
+		ChallengeMode.RACE_GHOST:
+			return "CHALLENGE: Racing vs. %s League Ghost — %s [%s]" % [lg, t_str, code]
+		ChallengeMode.RACE_TIME:
+			return "CHALLENGE: Racing vs. %s League Time — %s [%s]" % [lg, t_str, code]
+		ChallengeMode.WATCH_GHOST:
+			return "REPLAY: Watching %s League Ghost — %s [%s]" % [lg, t_str, code]
+	return ""
 
 
 func set_storage_root(new_root: String, reload: bool = true) -> void:
@@ -258,9 +369,48 @@ func set_storage_root(new_root: String, reload: bool = true) -> void:
 		load_records()
 
 
+func _archive_incompatible_records(archived_entries: Array[Dictionary]) -> void:
+	if archived_entries.is_empty():
+		return
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(storage_root))
+	var existing_list: Array = []
+	var arch_path := _records_archive_path()
+	if FileAccess.file_exists(arch_path):
+		var rf := FileAccess.open(arch_path, FileAccess.READ)
+		if rf != null:
+			var parsed: Variant = JSON.parse_string(rf.get_as_text())
+			rf.close()
+			if parsed is Dictionary and (parsed as Dictionary).get("archived_records", []) is Array:
+				existing_list = (parsed as Dictionary)["archived_records"] as Array
+
+	for entry in archived_entries:
+		var g_rel := str(entry.get("ghost_file", ""))
+		if not g_rel.is_empty():
+			var abs_src := ProjectSettings.globalize_path(storage_root.path_join(g_rel))
+			if FileAccess.file_exists(abs_src):
+				DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(_ghosts_archive_dir_path()))
+				var arch_rel := "ghosts_archive/%s" % g_rel.get_file()
+				var abs_dst := ProjectSettings.globalize_path(storage_root.path_join(arch_rel))
+				if DirAccess.rename_absolute(abs_src, abs_dst) == OK:
+					entry["ghost_file"] = arch_rel
+		existing_list.append(entry)
+
+	var arch_payload := {
+		"archive_format": 1,
+		"updated_at": Time.get_datetime_string_from_system(true),
+		"archived_records": existing_list,
+	}
+	var wf := FileAccess.open(arch_path, FileAccess.WRITE)
+	if wf != null:
+		wf.store_string(JSON.stringify(arch_payload, "\t"))
+		wf.flush()
+		wf.close()
+
+
 func load_records() -> void:
 	track_records.clear()
 	session_best_times.clear()
+	last_archived_count = 0
 	var path := _records_file_path()
 	if not FileAccess.file_exists(path):
 		return
@@ -272,29 +422,50 @@ func load_records() -> void:
 	if not (parsed is Dictionary):
 		return
 	var root_dict: Dictionary = parsed
+	var file_schema_v: int = int(root_dict.get("record_schema_version", root_dict.get("version", 1)))
 	var recs: Variant = root_dict.get("records", {})
 	if not (recs is Dictionary):
 		return
+
+	var archived_entries: Array[Dictionary] = []
+	var archive_stamp := Time.get_datetime_string_from_system(true)
 	for track_id in (recs as Dictionary).keys():
+		var tid_str := String(track_id)
 		var leagues_raw: Variant = (recs as Dictionary)[track_id]
 		if not (leagues_raw is Dictionary):
 			continue
 		var clean_leagues: Dictionary = {}
 		for lg in (leagues_raw as Dictionary).keys():
+			var lg_str := String(lg).to_upper()
 			var list_raw: Variant = (leagues_raw as Dictionary)[lg]
 			if not (list_raw is Array):
 				continue
 			var clean_list: Array[Dictionary] = []
 			for item in (list_raw as Array):
-				if item is Dictionary and item.has("time"):
-					clean_list.append(item as Dictionary)
+				if not (item is Dictionary) or not (item as Dictionary).has("time"):
+					continue
+				var rec_dict := item as Dictionary
+				var incompat := get_record_incompatibility_reason(rec_dict, tid_str, file_schema_v)
+				if not incompat.is_empty():
+					var arch_copy := rec_dict.duplicate(true)
+					arch_copy["archived_reason"] = incompat
+					arch_copy["archived_at"] = archive_stamp
+					archived_entries.append(arch_copy)
+					continue
+				clean_list.append(rec_dict)
 			clean_list.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a["time"]) < float(b["time"]))
 			if clean_list.size() > MAX_LEADERBOARD_ENTRIES:
 				clean_list.resize(MAX_LEADERBOARD_ENTRIES)
-			clean_leagues[String(lg).to_upper()] = clean_list
 			if not clean_list.is_empty():
-				session_best_times["%s_L%s" % [String(track_id), String(lg).to_upper()]] = clean_list[0]
-		track_records[String(track_id)] = clean_leagues
+				clean_leagues[lg_str] = clean_list
+				session_best_times["%s_L%s" % [tid_str, lg_str]] = clean_list[0]
+		if not clean_leagues.is_empty():
+			track_records[tid_str] = clean_leagues
+
+	if not archived_entries.is_empty():
+		last_archived_count = archived_entries.size()
+		_archive_incompatible_records(archived_entries)
+		save_records()
 
 
 func save_records() -> bool:
@@ -303,7 +474,10 @@ func save_records() -> bool:
 		push_warning("SPAAAAAAAAAACE: could not create save dir %s (err=%d)" % [storage_root, dir_err])
 
 	var payload := {
-		"version": RECORDS_VERSION,
+		"version": RECORD_SCHEMA_VERSION,
+		"record_schema_version": RECORD_SCHEMA_VERSION,
+		"physics_version": PHYSICS_VERSION,
+		"game_version": GAME_VERSION,
 		"records": track_records,
 	}
 	var json_str := JSON.stringify(payload, "\t")
@@ -420,21 +594,31 @@ func get_best_for_active_league(track_type: int, seed_val: int, league: String) 
 	return top[0] if not top.is_empty() else {}
 
 
-func get_active_ghost_record(track_type: int, seed_val: int, league: String) -> Dictionary:
-	var tid := get_track_id(selected_track_index) if launched_from_menu else get_track_id_for_seed(track_type, seed_val)
-	# Watch Ghost mode or explicit selection uses selected_ghost_record directly if matching
-	if not selected_ghost_record.is_empty():
-		var sel_tid := str(selected_ghost_record.get("track_id", tid))
-		var sel_lg := str(selected_ghost_record.get("league", league)).to_upper()
-		if watch_ghost_mode or (sel_tid == tid and sel_lg == league.to_upper()):
-			return selected_ghost_record
-	if not ghost_enabled:
+func get_active_target_record(track_type: int, seed_val: int, _league: String) -> Dictionary:
+	# Only race against a target time/splits when the player explicitly chose
+	# Race vs. Ghost or Race vs. Time from the Leaderboards screen.
+	if challenge_mode != ChallengeMode.RACE_GHOST and challenge_mode != ChallengeMode.RACE_TIME:
 		return {}
-	# Default: race against #1 PB ghost for this (track, league)
-	var top := get_top_records_for_track_id(tid, league)
-	for rec in top:
-		if not str(rec.get("ghost_file", "")).is_empty():
-			return rec
+	if selected_ghost_record.is_empty():
+		return {}
+	var tid := get_track_id(selected_track_index) if launched_from_menu else get_track_id_for_seed(track_type, seed_val)
+	var sel_tid := str(selected_ghost_record.get("track_id", tid))
+	if sel_tid == tid:
+		return selected_ghost_record
+	return {}
+
+
+func get_active_ghost_record(track_type: int, seed_val: int, _league: String) -> Dictionary:
+	# Only spawn a ghost hologram when the player explicitly chose
+	# Race vs. Ghost or View Ghost (never on a solo run or Race vs. Time).
+	if not watch_ghost_mode and challenge_mode != ChallengeMode.RACE_GHOST and challenge_mode != ChallengeMode.WATCH_GHOST:
+		return {}
+	if selected_ghost_record.is_empty():
+		return {}
+	var tid := get_track_id(selected_track_index) if launched_from_menu else get_track_id_for_seed(track_type, seed_val)
+	var sel_tid := str(selected_ghost_record.get("track_id", tid))
+	if watch_ghost_mode or sel_tid == tid:
+		return selected_ghost_record
 	return {}
 
 
@@ -446,7 +630,8 @@ func record_run_time_for_league(
 	weight_class: int,
 	build_code: String,
 	run_time: float,
-	ghost_frames: Array = []
+	ghost_frames: Array = [],
+	checkpoint_splits: Array = []
 ) -> Dictionary:
 	var tid := get_track_id(selected_track_index) if launched_from_menu else get_track_id_for_seed(track_type, seed_val)
 	var lg := league.to_upper()
@@ -458,6 +643,13 @@ func record_run_time_for_league(
 	var cls_name := SIZE_SHORT_NAMES[clampi(weight_class, 0, 2)]
 	var ghost_rel := ("ghosts/%s.bin" % uniq_id) if not ghost_frames.is_empty() else ""
 
+	var clean_splits: Array[float] = []
+	for s_val in checkpoint_splits:
+		clean_splits.append(float(s_val))
+	if clean_splits.is_empty():
+		clean_splits.append(run_time)
+
+	var t_rev := get_track_rev(tid)
 	var new_entry := {
 		"id": uniq_id,
 		"track_id": tid,
@@ -470,6 +662,11 @@ func record_run_time_for_league(
 		"pi": pi,
 		"league": lg,
 		"ghost_file": ghost_rel,
+		"game_version": GAME_VERSION,
+		"record_schema_version": RECORD_SCHEMA_VERSION,
+		"physics_version": PHYSICS_VERSION,
+		"track_rev": t_rev,
+		"checkpoint_splits": clean_splits,
 		"updated_at": stamp,
 	}
 
@@ -482,10 +679,13 @@ func record_run_time_for_league(
 			rank = i + 1
 			break
 
-	var made_top_10 := rank > 0 and rank <= MAX_LEADERBOARD_ENTRIES
-	if made_top_10 and not ghost_rel.is_empty():
+	var made_leaderboard := rank > 0 and rank <= MAX_LEADERBOARD_ENTRIES
+	if made_leaderboard and not ghost_rel.is_empty():
 		save_ghost_file(ghost_rel, {
-			"version": RECORDS_VERSION,
+			"version": RECORD_SCHEMA_VERSION,
+			"record_schema_version": RECORD_SCHEMA_VERSION,
+			"physics_version": PHYSICS_VERSION,
+			"track_rev": t_rev,
 			"track_id": tid,
 			"track_type": track_type,
 			"seed": seed_val,
@@ -495,10 +695,11 @@ func record_run_time_for_league(
 			"ship_class": cls_name,
 			"build_code": build_code,
 			"time": run_time,
+			"checkpoint_splits": clean_splits,
 			"frames": ghost_frames,
 		})
 
-	# Prune entries past Top 10 and remove any orphaned ghost files
+	# Prune entries past MAX_LEADERBOARD_ENTRIES and remove any orphaned ghost files
 	while top.size() > MAX_LEADERBOARD_ENTRIES:
 		var dropped: Dictionary = top.pop_back()
 		var dropped_ghost := str(dropped.get("ghost_file", ""))
@@ -511,13 +712,14 @@ func record_run_time_for_league(
 	if not top.is_empty():
 		session_best_times["%s_L%s" % [tid, lg]] = top[0]
 
-	if made_top_10:
+	if made_leaderboard:
 		save_records()
 
 	return {
 		"is_new_best": rank == 1,
-		"made_top_10": made_top_10,
-		"rank": rank if made_top_10 else -1,
+		"made_top_10": made_leaderboard,
+		"made_leaderboard": made_leaderboard,
+		"rank": rank if made_leaderboard else -1,
 		"prev_time": prev_best_time,
 		"best": top[0] if not top.is_empty() else new_entry,
 		"entry": new_entry,
@@ -825,3 +1027,38 @@ static func format_time(seconds: float) -> String:
 	var secs := int(floor(fmod(clamped, 60.0)))
 	var hundredths := int(floor(fmod(clamped * 100.0, 100.0)))
 	return "%02d:%02d.%02d" % [mins, secs, hundredths]
+
+
+static func format_time_ms(seconds: float) -> String:
+	var total_ms := int(round(maxf(seconds, 0.0) * 1000.0))
+	var mins := total_ms / 60000
+	var rem_ms := total_ms % 60000
+	var secs := rem_ms / 1000
+	var ms := rem_ms % 1000
+	return "%02d:%02d.%03d" % [mins, secs, ms]
+
+
+static func format_split_delta(delta_seconds: float) -> String:
+	var rounded_ms := int(round(delta_seconds * 1000.0))
+	if rounded_ms == 0:
+		return "0.000s"
+	var sign_str := "+" if rounded_ms > 0 else "-"
+	var abs_ms := absi(rounded_ms)
+	return "%s%d.%03ds" % [sign_str, abs_ms / 1000, abs_ms % 1000]
+
+
+static func get_split_delta_color(delta_seconds: float, full_saturation_s: float = 0.5) -> Color:
+	# Continuous spectrum:
+	#   0.000s  -> neutral grey
+	#  -0.500s  -> 100% vivid green (ahead / faster)
+	#  +0.500s  -> 100% vivid red (behind / slower)
+	var grey := Color(0.76, 0.80, 0.84, 1.0)
+	var full_green := Color(0.12, 1.00, 0.36, 1.0)
+	var full_red := Color(1.00, 0.16, 0.16, 1.0)
+	var span := maxf(full_saturation_s, 0.001)
+	var t := clampf(absf(delta_seconds) / span, 0.0, 1.0)
+	if delta_seconds < 0.0:
+		return grey.lerp(full_green, t)
+	elif delta_seconds > 0.0:
+		return grey.lerp(full_red, t)
+	return grey

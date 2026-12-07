@@ -22,6 +22,7 @@ enum Screen {
 }
 
 const StatBarScript = preload("res://stat_bar.gd")
+const LB_PAGE_SIZE: int = 10
 
 var _current_screen: Screen = Screen.TITLE
 var _preview_cache: Dictionary = {} # "<type>_<seed>" -> preview dict
@@ -54,11 +55,13 @@ var _track_preview: Control = null
 var _track_name_label: Label = null
 var _track_meta_label: Label = null
 var _track_blurb_label: Label = null
+var _btn_track_leaderboards: Button = null
 var _btn_reroll: Button = null
 var _focused_track_idx: int = 0
 
 # Weight / Chassis select widgets
 var _weight_hdr_label: Label = null
+var _weight_challenge_banner: Label = null
 var _weight_buttons: Array[Button] = []
 var _weight_title_label: Label = null
 var _weight_blurb_label: Label = null
@@ -68,35 +71,35 @@ var _focused_weight_idx: int = 0
 # Standard Tech Tier widgets
 var _tier_buttons: Array[Button] = []
 var _tier_header_label: Label = null
+var _tier_challenge_banner: Label = null
 var _tier_badge: Dictionary = {}
-var _tier_record_label: Label = null
 var _tier_bars: Dictionary = {}
 var _tier_blurb_label: Label = null
-var _tier_top10_box: Dictionary = {}
 var _focused_tier_num: int = 1
 
 # Custom Garage (Build-a-Drone) widgets
 var _garage_header_label: Label = null
+var _garage_challenge_banner: Label = null
 var _garage_slot_buttons: Array[Button] = [] # 0=Hull, 1=Thruster, 2=RCS, 3=Coolant
 var _garage_launch_btn: Button = null
 var _garage_badge: Dictionary = {}
-var _garage_record_label: Label = null
 var _garage_bars: Dictionary = {}
 var _garage_note_label: Label = null
-var _garage_top10_box: Dictionary = {}
 
-# Interactive Top-10 & Ghost Selector Screen widgets
-var _leaderboard_return_screen: Screen = Screen.TIER
-var _leaderboard_league: String = "D"
-var _leaderboard_entries: Array[Dictionary] = []
-var _leaderboard_focused_idx: int = 0
+# Dedicated 6-Column Paged Track Leaderboards widgets
+var _lb_col_entries: Array = [] # Array of 6 Array[Dictionary] (D..X)
+var _lb_pages: Array[int] = [0, 0, 0, 0, 0, 0]
+var _lb_sel_col: int = 0
+var _lb_sel_row: int = 0
+var _lb_col_headers: Array[Label] = []
+var _lb_cells: Array = [] # 6 arrays of 10 Buttons
 var _leaderboard_header_label: Label = null
-var _leaderboard_rows_container: VBoxContainer = null
-var _leaderboard_row_buttons: Array[Button] = []
-var _leaderboard_btn_race: Button = null
-var _leaderboard_btn_watch: Button = null
-var _leaderboard_btn_solo: Button = null
 var _leaderboard_status_label: Label = null
+var _leaderboard_btn_prev_page: Button = null
+var _leaderboard_btn_next_page: Button = null
+var _leaderboard_btn_race_ghost: Button = null
+var _leaderboard_btn_race_time: Button = null
+var _leaderboard_btn_watch_ghost: Button = null
 
 
 func _ready() -> void:
@@ -151,32 +154,76 @@ func _input(event: InputEvent) -> void:
 			get_viewport().set_input_as_handled()
 			return
 
-	# Intercept Y (Open Top-10 / Ghost Picker) on Tier & Garage screens
-	if _current_screen == Screen.TIER or _current_screen == Screen.GARAGE:
+	# Intercept Y / Triangle (Open Track Leaderboards) on Track Select screen
+	if _current_screen == Screen.TRACK:
 		var open_lb := false
 		if event is InputEventJoypadButton:
 			var jb_y := event as InputEventJoypadButton
 			open_lb = jb_y.pressed and jb_y.button_index == JOY_BUTTON_Y
 		elif event is InputEventKey:
-			var ke_l := event as InputEventKey
-			open_lb = ke_l.pressed and not ke_l.echo and (ke_l.keycode == KEY_L or ke_l.keycode == KEY_G)
+			var ke_y := event as InputEventKey
+			open_lb = ke_y.pressed and not ke_y.echo and (ke_y.keycode == KEY_Y or ke_y.keycode == KEY_L)
 		if open_lb:
-			_open_leaderboard_picker()
 			get_viewport().set_input_as_handled()
+			_open_leaderboard_picker()
 			return
 
-	# Intercept X (Watch Ghost Replay) on interactive Top-10 / Ghost Picker screen
+	# Intercept Xbox A/X/Y + LB/RB on the 6-Column Leaderboards screen
 	if _current_screen == Screen.LEADERBOARD:
-		var watch_pressed := false
+		var act_race_ghost := false
+		var act_race_time := false
+		var act_view_ghost := false
+		var act_prev_page := false
+		var act_next_page := false
 		if event is InputEventJoypadButton:
-			var jb_w := event as InputEventJoypadButton
-			watch_pressed = jb_w.pressed and jb_w.button_index == JOY_BUTTON_X
+			var jb_lb := event as InputEventJoypadButton
+			if jb_lb.pressed:
+				match jb_lb.button_index:
+					JOY_BUTTON_A:
+						act_race_ghost = true
+					JOY_BUTTON_X:
+						act_race_time = true
+					JOY_BUTTON_Y:
+						act_view_ghost = true
+					JOY_BUTTON_LEFT_SHOULDER:
+						act_prev_page = true
+					JOY_BUTTON_RIGHT_SHOULDER:
+						act_next_page = true
 		elif event is InputEventKey:
-			var ke_w := event as InputEventKey
-			watch_pressed = ke_w.pressed and not ke_w.echo and (ke_w.keycode == KEY_X or ke_w.keycode == KEY_W)
-		if watch_pressed:
+			var ke_lb := event as InputEventKey
+			if ke_lb.pressed and not ke_lb.echo:
+				match ke_lb.keycode:
+					KEY_ENTER, KEY_KP_ENTER:
+						act_race_ghost = true
+					KEY_X:
+						act_race_time = true
+					KEY_Y, KEY_W:
+						act_view_ghost = true
+					KEY_Q, KEY_PAGEUP:
+						act_prev_page = true
+					KEY_E, KEY_PAGEDOWN:
+						act_next_page = true
+		if act_race_ghost:
+			get_viewport().set_input_as_handled()
+			_on_leaderboard_race_ghost()
+			return
+		if act_race_time:
+			get_viewport().set_input_as_handled()
+			_on_leaderboard_race_time()
+			return
+		if act_view_ghost:
 			get_viewport().set_input_as_handled()
 			_on_leaderboard_watch_ghost()
+			return
+		if act_prev_page:
+			get_viewport().set_input_as_handled()
+			if _lb_can_prev_page():
+				_step_lb_page(-1)
+			return
+		if act_next_page:
+			get_viewport().set_input_as_handled()
+			if _lb_can_next_page():
+				_step_lb_page(1)
 			return
 
 	if _current_screen == Screen.GARAGE:
@@ -249,13 +296,35 @@ func _go_back() -> void:
 			GameState.skip_title_screen = false
 			_show_screen(Screen.TITLE)
 		Screen.TRACK:
+			GameState.clear_challenge()
 			_show_screen(Screen.MODE)
 		Screen.WEIGHT:
-			_show_screen(Screen.TRACK)
+			if (
+				GameState.challenge_mode == GameState.ChallengeMode.RACE_GHOST
+				or GameState.challenge_mode == GameState.ChallengeMode.RACE_TIME
+			):
+				_show_screen(Screen.LEADERBOARD)
+			else:
+				_show_screen(Screen.TRACK)
 		Screen.TIER, Screen.GARAGE:
 			_show_screen(Screen.WEIGHT)
 		Screen.LEADERBOARD:
-			_show_screen(_leaderboard_return_screen)
+			GameState.clear_challenge()
+			_show_screen(Screen.TRACK)
+
+
+func _refresh_challenge_banners() -> void:
+	var txt := GameState.get_challenge_summary_text()
+	var show_banner := not txt.is_empty() and (
+		GameState.challenge_mode == GameState.ChallengeMode.RACE_GHOST
+		or GameState.challenge_mode == GameState.ChallengeMode.RACE_TIME
+	)
+	var col := Color(0.38, 0.94, 1.0, 1.0) if GameState.challenge_mode == GameState.ChallengeMode.RACE_GHOST else Color(1.0, 0.84, 0.32, 1.0)
+	for lbl in [_weight_challenge_banner, _tier_challenge_banner, _garage_challenge_banner]:
+		if lbl != null:
+			(lbl as Label).visible = show_banner
+			(lbl as Label).text = txt
+			(lbl as Label).add_theme_color_override("font_color", col)
 
 
 func _show_screen(screen: Screen) -> void:
@@ -272,6 +341,7 @@ func _show_screen(screen: Screen) -> void:
 		Screen.TITLE:
 			_footer_label.text = "START / A / CLICK: Begin"
 		Screen.MODE:
+			GameState.clear_challenge()
 			_footer_label.text = "D-Pad / Stick: Navigate   |   A: Select   |   B: Back"
 			_refresh_control_style_ui()
 			_refresh_telemetry_button()
@@ -280,29 +350,31 @@ func _show_screen(screen: Screen) -> void:
 			else:
 				_btn_quick_race.grab_focus()
 		Screen.TRACK:
-			_footer_label.text = "D-Pad / Stick: Select Track   |   A: Confirm   |   X / R: Re-roll Random   |   B: Back"
+			_footer_label.text = "D-Pad / Stick: Select Track   |   A: Confirm   |   Y / L: Leaderboards   |   X / R: Re-roll Random   |   B: Back"
 			_refresh_track_preview(_focused_track_idx)
 			var idx := clampi(_focused_track_idx, 0, _track_buttons.size() - 1)
 			_track_buttons[idx].grab_focus()
 		Screen.WEIGHT:
 			_weight_hdr_label.text = "SELECT CHASSIS" if GameState.custom_build_mode else "SELECT WEIGHT CLASS"
+			_refresh_challenge_banners()
 			_footer_label.text = "D-Pad / Stick: Choose Chassis   |   A: Confirm   |   X: Toggle Stats   |   B: Back"
 			_refresh_weight_details(_focused_weight_idx, true)
 			var idx := clampi(_focused_weight_idx, 0, _weight_buttons.size() - 1)
 			_weight_buttons[idx].grab_focus()
 		Screen.TIER:
-			_footer_label.text = "D-Pad / Stick: Tech Tier   |   A: Launch   |   X: Stats   |   Y / G: Top 10 & Ghosts   |   B: Back"
+			_refresh_challenge_banners()
+			_footer_label.text = "D-Pad / Stick: Tech Tier   |   A: Launch   |   X: Toggle Stats   |   B: Back"
 			_refresh_tier_button_badges()
 			_refresh_tier_details(_focused_tier_num, true)
 			var idx := clampi(_focused_tier_num - 1, 0, _tier_buttons.size() - 1)
 			_tier_buttons[idx].grab_focus()
 		Screen.GARAGE:
-			_footer_label.text = "Up/Down: Slot   |   Left/Right: Tier   |   X: Stats   |   Y / G: Ghosts   |   Start: Launch   |   B: Back"
+			_refresh_challenge_banners()
+			_footer_label.text = "Up/Down: Slot   |   Left/Right: Tier   |   X: Toggle Stats   |   Start: Launch   |   B: Back"
 			_refresh_garage_ui(true)
 			if not _garage_slot_buttons.is_empty():
 				_garage_slot_buttons[0].grab_focus()
 		Screen.LEADERBOARD:
-			_footer_label.text = "Up/Down: Pick Saved Run   |   A: Race vs. Ghost   |   X / W: Watch Ghost Replay   |   B: Back"
 			_refresh_leaderboard_screen()
 
 
@@ -362,6 +434,7 @@ func _on_reroll_pressed() -> void:
 func _on_track_selected(track_idx: int) -> void:
 	GameState.selected_track_index = clampi(track_idx, 0, GameState.get_track_option_count() - 1)
 	_focused_track_idx = GameState.selected_track_index
+	GameState.clear_challenge()
 	_show_screen(Screen.WEIGHT)
 
 
@@ -416,8 +489,6 @@ func _refresh_tier_details(tier_num: int, instant: bool = false) -> void:
 	if not stats.is_empty():
 		_apply_league_badge(_tier_badge, stats)
 		_apply_stat_bars(_tier_bars, stats, instant)
-		_update_league_record_label(_tier_record_label, str(stats["league"]))
-		_refresh_top10_preview(_tier_top10_box, str(stats["league"]))
 
 
 func _on_tier_selected(tier_num: int) -> void:
@@ -468,14 +539,12 @@ func _refresh_garage_ui(instant: bool = false) -> void:
 
 	_apply_league_badge(_garage_badge, stats)
 	_apply_stat_bars(_garage_bars, stats, instant)
-	_update_league_record_label(_garage_record_label, str(stats["league"]))
-	_refresh_top10_preview(_garage_top10_box, str(stats["league"]))
 
 	if ct == 0:
 		_garage_note_label.text = "Uncooled build: lighter chassis — Main Engine melts in %.1f s of Overburn." % float(stats["engine_melt_time_s"])
 		_garage_note_label.add_theme_color_override("font_color", Color(1.0, 0.58, 0.24, 0.95))
 	else:
-		_garage_note_label.text = "D-Pad Left/Right swaps tiers — X toggles stats — Y picks/watches ghosts."
+		_garage_note_label.text = "D-Pad Left/Right swaps part tiers — X toggles Hard Stats."
 		_garage_note_label.add_theme_color_override("font_color", Color(0.70, 0.86, 0.98, 0.85))
 
 
@@ -495,184 +564,253 @@ func _launch_custom_garage_race() -> void:
 
 
 # ---------------------------------------------------------------------------
-# Interactive Top-10 Leaderboard & Ghost Selector / Watch Replay Logic
+# Dedicated 6-Column Paged Track Leaderboards (D / C / B / A / S / X)
+#   - Opened via Xbox Y / Triangle from Track Select
+#   - 6 side-by-side League columns, 10 times per page (LB/RB pages active col)
+#   - Xbox A: Race vs. Ghost -> Chassis -> Tier/Garage (any vehicle!)
+#   - Xbox X: Race vs. Time  -> Chassis -> Tier/Garage (any vehicle!)
+#   - Xbox Y: View Ghost     -> Immediate spectator replay
 # ---------------------------------------------------------------------------
-func _get_active_menu_league() -> String:
-	if _current_screen == Screen.GARAGE:
-		var st: Dictionary = GameState.compute_custom_ship_stats(
-			GameState.selected_weight_class,
-			GameState.selected_hull_tier,
-			GameState.selected_engine_tier,
-			GameState.selected_rcs_tier,
-			GameState.selected_hms_tier
-		)
-		return str(st.get("league", "D"))
-	var st_std: Dictionary = GameState.compute_ship_stats(GameState.selected_weight_class, _focused_tier_num)
-	return str(st_std.get("league", "D"))
-
-
 func _open_leaderboard_picker() -> void:
-	if _current_screen == Screen.TIER:
-		GameState.set_standard_loadout(GameState.selected_weight_class, _focused_tier_num)
-	_leaderboard_return_screen = _current_screen
-	_leaderboard_league = _get_active_menu_league()
-	_leaderboard_focused_idx = 0
+	GameState.selected_track_index = clampi(_focused_track_idx, 0, GameState.get_track_option_count() - 1)
+	_lb_pages = [0, 0, 0, 0, 0, 0]
+	_lb_sel_col = 0
+	_lb_sel_row = 0
+	# Auto-focus the first league column that has at least one recorded time
+	for c in range(GameState.LEAGUE_ORDER.size()):
+		var recs: Array[Dictionary] = GameState.get_top_records_for_league(
+			GameState.selected_track_index, GameState.LEAGUE_ORDER[c]
+		)
+		if not recs.is_empty():
+			_lb_sel_col = c
+			break
 	_show_screen(Screen.LEADERBOARD)
-
-
-func _refresh_top10_preview(box: Dictionary, league: String) -> void:
-	if box.is_empty():
-		return
-	var title_lbl: Label = box["title"]
-	var list_lbl: Label = box["list"]
-	var ghost_btn: Button = box["ghost_btn"]
-	var top: Array[Dictionary] = GameState.get_top_records_for_league(GameState.selected_track_index, league)
-	var track_id: String = GameState.get_track_id(GameState.selected_track_index)
-	var active_ghost_id := ""
-	if GameState.ghost_enabled:
-		if not GameState.selected_ghost_record.is_empty() and str(GameState.selected_ghost_record.get("track_id", "")) == track_id and str(GameState.selected_ghost_record.get("league", "")) == league:
-			active_ghost_id = str(GameState.selected_ghost_record.get("id", ""))
-		elif not top.is_empty():
-			active_ghost_id = str(top[0].get("id", ""))
-
-	title_lbl.text = "TOP 10 — %s LEAGUE" % league
-	title_lbl.add_theme_color_override("font_color", GameState.get_league_color(league))
-
-	if top.is_empty():
-		list_lbl.text = "No times recorded yet.\nFinish a lap in %s League\nto record #1 & save a ghost!" % league
-		list_lbl.add_theme_color_override("font_color", Color(0.65, 0.78, 0.90, 0.82))
-		ghost_btn.text = "[Y] Top 10 & Ghosts (Empty)"
-		return
-
-	var lines := PackedStringArray()
-	for i in top.size():
-		var rec: Dictionary = top[i]
-		var t_str := GameState.format_time(float(rec["time"]))
-		var code := str(rec.get("build_code", "----"))
-		var pi := int(rec.get("pi", 100))
-		var mark := " ★" if (not active_ghost_id.is_empty() and str(rec.get("id", "")) == active_ghost_id) else ""
-		lines.append("#%-2d %s  [%s] %d%s" % [i + 1, t_str, code, pi, mark])
-	list_lbl.text = "\n".join(lines)
-	list_lbl.add_theme_color_override("font_color", Color(0.88, 0.96, 1.0, 0.95))
-	var g_state := "ON" if GameState.ghost_enabled else "OFF"
-	ghost_btn.text = "[Y] Select / Watch Ghost (%s)" % g_state
 
 
 func _refresh_leaderboard_screen() -> void:
 	var track_info: Dictionary = GameState.get_active_track_info()
-	_leaderboard_entries = GameState.get_top_records_for_league(GameState.selected_track_index, _leaderboard_league)
-	_leaderboard_header_label.text = "%s   •   %s LEAGUE TOP 10" % [
-		str(track_info["name"]),
-		_leaderboard_league,
-	]
-	_leaderboard_header_label.add_theme_color_override("font_color", GameState.get_league_color(_leaderboard_league))
+	_leaderboard_header_label.text = "%s  —  LEADERBOARDS" % str(track_info["name"]).to_upper()
 
-	for child in _leaderboard_rows_container.get_children():
-		_leaderboard_rows_container.remove_child(child)
-		child.queue_free()
-	_leaderboard_row_buttons.clear()
+	_lb_col_entries.clear()
+	for c in range(GameState.LEAGUE_ORDER.size()):
+		var lg: String = GameState.LEAGUE_ORDER[c]
+		var recs: Array[Dictionary] = GameState.get_top_records_for_league(GameState.selected_track_index, lg)
+		_lb_col_entries.append(recs)
+		var max_page := maxi((recs.size() - 1) / LB_PAGE_SIZE, 0) if not recs.is_empty() else 0
+		_lb_pages[c] = clampi(_lb_pages[c], 0, max_page)
+		_refresh_lb_column(c)
 
-	var track_id: String = GameState.get_track_id(GameState.selected_track_index)
-	var active_ghost_id := ""
-	if GameState.ghost_enabled:
-		if not GameState.selected_ghost_record.is_empty() and str(GameState.selected_ghost_record.get("track_id", "")) == track_id and str(GameState.selected_ghost_record.get("league", "")) == _leaderboard_league:
-			active_ghost_id = str(GameState.selected_ghost_record.get("id", ""))
-		elif not _leaderboard_entries.is_empty():
-			active_ghost_id = str(_leaderboard_entries[0].get("id", ""))
+	_wire_lb_focus_neighbors()
+	_lb_sel_col = clampi(_lb_sel_col, 0, GameState.LEAGUE_ORDER.size() - 1)
+	var active_count := _lb_page_item_count(_lb_sel_col)
+	_lb_sel_row = clampi(_lb_sel_row, 0, maxi(active_count - 1, 0))
+	var cell: Button = (_lb_cells[_lb_sel_col] as Array)[_lb_sel_row] as Button
+	cell.grab_focus()
+	_select_lb_cell(_lb_sel_col, _lb_sel_row)
 
-	if _leaderboard_entries.is_empty():
-		var empty_lbl := Label.new()
-		empty_lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		empty_lbl.add_theme_font_size_override("font_size", 18)
-		empty_lbl.add_theme_color_override("font_color", Color(0.72, 0.86, 0.96, 0.9))
-		empty_lbl.text = "No saved runs in %s League on this track yet.\nFinish a lap to record a Top-10 time and ghost!" % _leaderboard_league
-		_leaderboard_rows_container.add_child(empty_lbl)
-		_leaderboard_btn_race.disabled = true
-		_leaderboard_btn_watch.disabled = true
-		_leaderboard_btn_solo.grab_focus()
-		_leaderboard_status_label.text = "Ghost Racing: %s" % ("ON" if GameState.ghost_enabled else "OFF (Solo)")
+
+func _lb_page_item_count(col: int) -> int:
+	if col < 0 or col >= _lb_col_entries.size():
+		return 0
+	var recs: Array = _lb_col_entries[col]
+	var start_idx: int = _lb_pages[col] * LB_PAGE_SIZE
+	return clampi(recs.size() - start_idx, 0, LB_PAGE_SIZE)
+
+
+func _refresh_lb_column(col: int) -> void:
+	var lg: String = GameState.LEAGUE_ORDER[col]
+	var lg_col: Color = GameState.get_league_color(lg)
+	var recs: Array = _lb_col_entries[col]
+	var total_pages := maxi((recs.size() + LB_PAGE_SIZE - 1) / LB_PAGE_SIZE, 1)
+	var cur_page: int = _lb_pages[col]
+	var hdr: Label = _lb_col_headers[col]
+	if total_pages > 1:
+		hdr.text = "%s LEAGUE  (%d/%d)" % [lg, cur_page + 1, total_pages]
+	else:
+		hdr.text = "%s LEAGUE" % lg
+	hdr.add_theme_color_override("font_color", lg_col)
+
+	var start_idx := cur_page * LB_PAGE_SIZE
+	var cells: Array = _lb_cells[col]
+	for r in range(LB_PAGE_SIZE):
+		var btn: Button = cells[r] as Button
+		var global_idx := start_idx + r
+		if global_idx < recs.size():
+			var rec: Dictionary = recs[global_idx]
+			var t_str := GameState.format_time_ms(float(rec["time"]))
+			var code := str(rec.get("build_code", "----"))
+			btn.text = "#%-2d %s %s" % [global_idx + 1, t_str, code]
+			btn.disabled = false
+			btn.focus_mode = Control.FOCUS_ALL
+			btn.modulate = Color(1.0, 1.0, 1.0, 1.0)
+		elif r == 0:
+			# Row 0 stays focusable on empty columns so Left/Right sweeps cleanly across all 6 leagues
+			btn.text = "— No Times —"
+			btn.disabled = false
+			btn.focus_mode = Control.FOCUS_ALL
+			btn.modulate = Color(0.65, 0.72, 0.80, 0.72)
+		else:
+			btn.text = ""
+			btn.disabled = true
+			btn.focus_mode = Control.FOCUS_NONE
+			btn.modulate = Color(0.50, 0.56, 0.64, 0.28)
+
+
+func _wire_lb_focus_neighbors() -> void:
+	var num_cols := GameState.LEAGUE_ORDER.size()
+	for c in range(num_cols):
+		var count_c := maxi(_lb_page_item_count(c), 1)
+		var cells_c: Array = _lb_cells[c]
+		for r in range(count_c):
+			var btn: Button = cells_c[r] as Button
+			btn.focus_neighbor_top = (cells_c[maxi(r - 1, 0)] as Button).get_path()
+			btn.focus_neighbor_bottom = (cells_c[mini(r + 1, count_c - 1)] as Button).get_path()
+			if c > 0:
+				var prev_max := maxi(_lb_page_item_count(c - 1), 1) - 1
+				btn.focus_neighbor_left = ((_lb_cells[c - 1] as Array)[mini(r, prev_max)] as Button).get_path()
+			else:
+				btn.focus_neighbor_left = btn.get_path()
+			if c < num_cols - 1:
+				var next_max := maxi(_lb_page_item_count(c + 1), 1) - 1
+				btn.focus_neighbor_right = ((_lb_cells[c + 1] as Array)[mini(r, next_max)] as Button).get_path()
+			else:
+				btn.focus_neighbor_right = btn.get_path()
+
+
+func _on_lb_cell_gui_input(event: InputEvent, col: int, row: int) -> void:
+	if event is InputEventMouseButton:
+		var mb := event as InputEventMouseButton
+		if mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT:
+			var cell: Button = (_lb_cells[col] as Array)[row] as Button
+			if cell.focus_mode != Control.FOCUS_NONE:
+				cell.grab_focus()
+				_select_lb_cell(col, row)
+				if mb.double_click:
+					_on_leaderboard_race_ghost()
+
+
+func _select_lb_cell(col: int, row: int) -> void:
+	_lb_sel_col = clampi(col, 0, GameState.LEAGUE_ORDER.size() - 1)
+	_lb_sel_row = clampi(row, 0, LB_PAGE_SIZE - 1)
+	_refresh_lb_controls()
+
+
+func _get_selected_lb_record() -> Dictionary:
+	if _lb_sel_col < 0 or _lb_sel_col >= _lb_col_entries.size():
+		return {}
+	var recs: Array = _lb_col_entries[_lb_sel_col]
+	var idx: int = _lb_pages[_lb_sel_col] * LB_PAGE_SIZE + _lb_sel_row
+	if idx >= 0 and idx < recs.size():
+		return recs[idx] as Dictionary
+	return {}
+
+
+func _lb_can_prev_page() -> bool:
+	if _lb_sel_col < 0 or _lb_sel_col >= _lb_pages.size():
+		return false
+	return _lb_pages[_lb_sel_col] > 0
+
+
+func _lb_can_next_page() -> bool:
+	if _lb_sel_col < 0 or _lb_sel_col >= _lb_col_entries.size():
+		return false
+	var recs: Array = _lb_col_entries[_lb_sel_col]
+	return (_lb_pages[_lb_sel_col] + 1) * LB_PAGE_SIZE < recs.size()
+
+
+func _step_lb_page(delta_page: int) -> void:
+	if _lb_sel_col < 0 or _lb_sel_col >= _lb_col_entries.size():
 		return
+	var recs: Array = _lb_col_entries[_lb_sel_col]
+	var max_page := maxi((recs.size() - 1) / LB_PAGE_SIZE, 0) if not recs.is_empty() else 0
+	var new_page := clampi(_lb_pages[_lb_sel_col] + delta_page, 0, max_page)
+	if new_page == _lb_pages[_lb_sel_col]:
+		return
+	_lb_pages[_lb_sel_col] = new_page
+	_refresh_lb_column(_lb_sel_col)
+	_wire_lb_focus_neighbors()
+	var cnt := _lb_page_item_count(_lb_sel_col)
+	_lb_sel_row = clampi(_lb_sel_row, 0, maxi(cnt - 1, 0))
+	var cell: Button = (_lb_cells[_lb_sel_col] as Array)[_lb_sel_row] as Button
+	cell.grab_focus()
+	_select_lb_cell(_lb_sel_col, _lb_sel_row)
 
-	for i in _leaderboard_entries.size():
-		var rec: Dictionary = _leaderboard_entries[i]
-		var has_ghost := not str(rec.get("ghost_file", "")).is_empty()
-		var is_sel := (not active_ghost_id.is_empty() and str(rec.get("id", "")) == active_ghost_id)
-		var g_tag := "  ★ ACTIVE GHOST" if is_sel else ("  [Ghost]" if has_ghost else "  [No Ghost]")
-		var row_txt := "#%-2d   %s   |   %-15s   [%s]   %s %d%s" % [
-			i + 1,
-			GameState.format_time(float(rec["time"])),
+
+func _refresh_lb_controls() -> void:
+	var lg: String = GameState.LEAGUE_ORDER[_lb_sel_col]
+	var rec := _get_selected_lb_record()
+	var has_rec := not rec.is_empty()
+	var has_ghost := has_rec and not str(rec.get("ghost_file", "")).is_empty()
+
+	_leaderboard_btn_race_ghost.disabled = not has_ghost
+	_leaderboard_btn_race_time.disabled = not has_rec
+	_leaderboard_btn_watch_ghost.disabled = not has_ghost
+
+	var can_prev := _lb_can_prev_page()
+	var can_next := _lb_can_next_page()
+	_leaderboard_btn_prev_page.visible = can_prev
+	_leaderboard_btn_prev_page.disabled = not can_prev
+	_leaderboard_btn_next_page.visible = can_next
+	_leaderboard_btn_next_page.disabled = not can_next
+
+	if has_rec:
+		var rank_num: int = _lb_pages[_lb_sel_col] * LB_PAGE_SIZE + _lb_sel_row + 1
+		var g_note := "Ghost Ready" if has_ghost else "No Ghost"
+		_leaderboard_status_label.text = "%s LEAGUE  #%d   —   %s   |   %s [%s]   %s %d   |   %s" % [
+			lg,
+			rank_num,
+			GameState.format_time_ms(float(rec["time"])),
 			str(rec.get("ship_class", "")),
 			str(rec.get("build_code", "----")),
-			str(rec.get("league", _leaderboard_league)),
+			str(rec.get("league", lg)),
 			int(rec.get("pi", 100)),
-			g_tag,
+			g_note,
 		]
-		var btn := _make_menu_button(row_txt, Vector2(820.0, 38.0))
-		btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
-		btn.add_theme_font_size_override("font_size", 15)
-		btn.focus_entered.connect(_on_leaderboard_row_focused.bind(i))
-		btn.mouse_entered.connect(_on_leaderboard_row_focused.bind(i))
-		btn.pressed.connect(_on_leaderboard_race_ghost.bind(i))
-		_leaderboard_rows_container.add_child(btn)
-		_leaderboard_row_buttons.append(btn)
+		_leaderboard_status_label.add_theme_color_override("font_color", GameState.get_league_color(lg).lightened(0.25))
+	else:
+		_leaderboard_status_label.text = "%s LEAGUE  —  No compatible times recorded on this track yet." % lg
+		_leaderboard_status_label.add_theme_color_override("font_color", Color(0.68, 0.78, 0.88, 0.85))
 
-	_leaderboard_focused_idx = clampi(_leaderboard_focused_idx, 0, _leaderboard_row_buttons.size() - 1)
-	_leaderboard_row_buttons[_leaderboard_focused_idx].grab_focus()
-	_on_leaderboard_row_focused(_leaderboard_focused_idx)
+	# Dynamic edge/footer hints: strictly hide LB / RB whenever no previous/next page exists!
+	var parts := PackedStringArray(["D-Pad / Stick: Select Time"])
+	if has_ghost:
+		parts.append("A: Race vs. Ghost")
+	if has_rec:
+		parts.append("X: Race vs. Time")
+	if has_ghost:
+		parts.append("Y: View Ghost")
+	if can_prev:
+		parts.append("LB: Prev %d" % LB_PAGE_SIZE)
+	if can_next:
+		parts.append("RB: Next %d" % LB_PAGE_SIZE)
+	parts.append("B: Back")
+	_footer_label.text = "   |   ".join(parts)
 
 
-func _on_leaderboard_row_focused(idx: int) -> void:
-	_leaderboard_focused_idx = clampi(idx, 0, maxi(_leaderboard_entries.size() - 1, 0))
-	if _leaderboard_entries.is_empty():
-		_leaderboard_btn_race.disabled = true
-		_leaderboard_btn_watch.disabled = true
+func _on_leaderboard_race_ghost() -> void:
+	var rec := _get_selected_lb_record()
+	if rec.is_empty() or str(rec.get("ghost_file", "")).is_empty():
 		return
-	var rec: Dictionary = _leaderboard_entries[_leaderboard_focused_idx]
-	var has_ghost := not str(rec.get("ghost_file", "")).is_empty()
-	_leaderboard_btn_race.disabled = false
-	_leaderboard_btn_watch.disabled = not has_ghost
-	_leaderboard_btn_solo.text = "Ghost Racing: ON (Click for Solo)" if GameState.ghost_enabled else "Ghost Racing: OFF (Click for ON)"
-	_leaderboard_status_label.text = "Selected #%d: %s  —  %s [%s]  (%s %d)" % [
-		_leaderboard_focused_idx + 1,
-		GameState.format_time(float(rec["time"])),
-		str(rec.get("ship_class", "")),
-		str(rec.get("build_code", "")),
-		str(rec.get("league", _leaderboard_league)),
-		int(rec.get("pi", 100)),
-	]
+	GameState.set_challenge_race_ghost(rec)
+	_show_screen(Screen.WEIGHT)
 
 
-func _on_leaderboard_race_ghost(idx: int = -1) -> void:
-	var pick := idx if idx >= 0 else _leaderboard_focused_idx
-	if pick < 0 or pick >= _leaderboard_entries.size():
+func _on_leaderboard_race_time() -> void:
+	var rec := _get_selected_lb_record()
+	if rec.is_empty():
 		return
-	GameState.ghost_enabled = true
-	GameState.watch_ghost_mode = false
-	GameState.selected_ghost_record = _leaderboard_entries[pick]
-	GameState.launched_from_menu = true
-	GameState.skip_title_screen = true
-	get_tree().change_scene_to_file("res://level.tscn")
+	GameState.set_challenge_race_time(rec)
+	_show_screen(Screen.WEIGHT)
 
 
 func _on_leaderboard_watch_ghost() -> void:
-	if _leaderboard_focused_idx < 0 or _leaderboard_focused_idx >= _leaderboard_entries.size():
+	var rec := _get_selected_lb_record()
+	if rec.is_empty() or str(rec.get("ghost_file", "")).is_empty():
 		return
-	var rec: Dictionary = _leaderboard_entries[_leaderboard_focused_idx]
-	if str(rec.get("ghost_file", "")).is_empty():
-		return
-	GameState.ghost_enabled = true
-	GameState.watch_ghost_mode = true
-	GameState.selected_ghost_record = rec
+	GameState.set_challenge_watch_ghost(rec)
 	GameState.launched_from_menu = true
 	GameState.skip_title_screen = true
 	get_tree().change_scene_to_file("res://level.tscn")
-
-
-func _on_leaderboard_toggle_solo() -> void:
-	GameState.ghost_enabled = not GameState.ghost_enabled
-	if not GameState.ghost_enabled:
-		GameState.selected_ghost_record = {}
-	_refresh_leaderboard_screen()
 
 
 # ---------------------------------------------------------------------------
@@ -777,23 +915,6 @@ func _apply_stat_bars(bars: Dictionary, stats: Dictionary, instant: bool) -> voi
 		(bars["hard_panel"] as Control).visible = _show_hard_stats
 	if bars.has("toggle_btn"):
 		(bars["toggle_btn"] as Button).text = "[X] Show Stat Bars" if _show_hard_stats else "[X] Show Hard Stats"
-
-
-func _update_league_record_label(lbl: Label, league: String) -> void:
-	var best: Dictionary = GameState.get_best_time_for_league(GameState.selected_track_index, league)
-	if not best.is_empty():
-		var code_str := str(best.get("build_code", ""))
-		var suffix := (" [%s]" % code_str) if not code_str.is_empty() else ""
-		lbl.text = "BEST (%s LEAGUE):  %s  —  %s%s" % [
-			league,
-			GameState.format_time(float(best["time"])),
-			str(best.get("ship_class", "")),
-			suffix,
-		]
-		lbl.add_theme_color_override("font_color", Color(0.35, 1.0, 0.68, 1.0))
-	else:
-		lbl.text = "BEST (%s LEAGUE):  --:--.--  (No Record Yet)" % league
-		lbl.add_theme_color_override("font_color", Color(0.70, 0.85, 0.96, 0.88))
 
 
 # ---------------------------------------------------------------------------
@@ -949,48 +1070,32 @@ func _create_stat_bars_block(parent: Node) -> Dictionary:
 	return result
 
 
-func _create_top10_preview_column(parent: Node) -> Dictionary:
-	var panel := PanelContainer.new()
-	panel.custom_minimum_size = Vector2(305.0, 0.0)
-	var sb := _make_panel_style(Color(0.24, 0.54, 0.80, 0.50))
-	sb.bg_color = Color(0.03, 0.05, 0.09, 0.88)
-	sb.content_margin_left = 14.0
-	sb.content_margin_right = 14.0
-	sb.content_margin_top = 12.0
-	sb.content_margin_bottom = 12.0
-	panel.add_theme_stylebox_override("panel", sb)
-	parent.add_child(panel)
+func _make_challenge_banner(parent: Node) -> Label:
+	var lbl := Label.new()
+	lbl.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	lbl.add_theme_font_size_override("font_size", 15)
+	lbl.visible = false
+	parent.add_child(lbl)
+	return lbl
 
-	var vbox := VBoxContainer.new()
-	vbox.add_theme_constant_override("separation", 8)
-	panel.add_child(vbox)
 
-	var title := Label.new()
-	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	title.add_theme_font_size_override("font_size", 16)
-	title.text = "TOP 10 — D LEAGUE"
-	vbox.add_child(title)
-
-	var list_lbl := Label.new()
-	list_lbl.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	list_lbl.add_theme_font_size_override("font_size", 13)
-	list_lbl.text = "No times recorded yet."
-	vbox.add_child(list_lbl)
-
-	var ghost_btn := Button.new()
-	ghost_btn.text = "[Y] Select / Watch Ghost"
-	ghost_btn.focus_mode = Control.FOCUS_NONE
-	ghost_btn.custom_minimum_size = Vector2(260.0, 34.0)
-	ghost_btn.add_theme_font_size_override("font_size", 13)
-	ghost_btn.pressed.connect(_open_leaderboard_picker)
-	vbox.add_child(ghost_btn)
-
-	return {
-		"panel": panel,
-		"title": title,
-		"list": list_lbl,
-		"ghost_btn": ghost_btn,
-	}
+func _make_lb_cell_style(border_col: Color, bg_col: Color) -> StyleBoxFlat:
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = bg_col
+	sb.border_width_left = 1
+	sb.border_width_top = 1
+	sb.border_width_right = 1
+	sb.border_width_bottom = 1
+	sb.border_color = border_col
+	sb.corner_radius_top_left = 4
+	sb.corner_radius_top_right = 4
+	sb.corner_radius_bottom_right = 4
+	sb.corner_radius_bottom_left = 4
+	sb.content_margin_left = 6.0
+	sb.content_margin_right = 6.0
+	sb.content_margin_top = 2.0
+	sb.content_margin_bottom = 2.0
+	return sb
 
 
 func _build_ui() -> void:
@@ -1177,23 +1282,36 @@ func _build_ui() -> void:
 	_track_blurb_label.add_theme_color_override("font_color", Color(0.80, 0.90, 0.98, 0.92))
 	track_right.add_child(_track_blurb_label)
 
-	_btn_reroll = _make_menu_button("Re-roll Random Track  [X / R]", Vector2(280.0, 42.0))
+	var track_btn_row := HBoxContainer.new()
+	track_btn_row.add_theme_constant_override("separation", 12)
+	track_right.add_child(track_btn_row)
+
+	_btn_track_leaderboards = _make_menu_button("Leaderboards  [Y / L]", Vector2(240.0, 42.0))
+	_btn_track_leaderboards.focus_mode = Control.FOCUS_NONE
+	_btn_track_leaderboards.add_theme_font_size_override("font_size", 16)
+	_btn_track_leaderboards.add_theme_color_override("font_color", Color(0.45, 0.92, 1.0, 1.0))
+	_btn_track_leaderboards.pressed.connect(_open_leaderboard_picker)
+	track_btn_row.add_child(_btn_track_leaderboards)
+
+	_btn_reroll = _make_menu_button("Re-roll Random Track  [X / R]", Vector2(260.0, 42.0))
+	_btn_reroll.focus_mode = Control.FOCUS_NONE
+	_btn_reroll.add_theme_font_size_override("font_size", 16)
 	_btn_reroll.pressed.connect(_on_reroll_pressed)
 	_btn_reroll.visible = false
-	track_right.add_child(_btn_reroll)
+	track_btn_row.add_child(_btn_reroll)
 
 	# --- 4. CHASSIS / WEIGHT CLASS SELECT (Visual Bars, 3 Chassis Options) ---
 	_weight_box = PanelContainer.new()
 	_weight_box.set_anchors_preset(Control.PRESET_CENTER)
 	_weight_box.offset_left = -480.0
 	_weight_box.offset_right = 480.0
-	_weight_box.offset_top = -235.0
-	_weight_box.offset_bottom = 235.0
+	_weight_box.offset_top = -245.0
+	_weight_box.offset_bottom = 245.0
 	_weight_box.add_theme_stylebox_override("panel", _make_panel_style())
 	add_child(_weight_box)
 
 	var w_outer := VBoxContainer.new()
-	w_outer.add_theme_constant_override("separation", 18)
+	w_outer.add_theme_constant_override("separation", 14)
 	_weight_box.add_child(w_outer)
 
 	_weight_hdr_label = Label.new()
@@ -1201,6 +1319,8 @@ func _build_ui() -> void:
 	_weight_hdr_label.add_theme_font_size_override("font_size", 30)
 	_weight_hdr_label.text = "SELECT CHASSIS"
 	w_outer.add_child(_weight_hdr_label)
+
+	_weight_challenge_banner = _make_challenge_banner(w_outer)
 
 	var w_cols := HBoxContainer.new()
 	w_cols.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -1241,18 +1361,18 @@ func _build_ui() -> void:
 
 	_weight_bars = _create_stat_bars_block(w_right)
 
-	# --- 5. STANDARD TECH TIER SELECT (Quick-Pick T1-T4 w/ Forza Badge, 4 Bars & Live Top 10) ---
+	# --- 5. STANDARD TECH TIER SELECT (Quick-Pick T1-T4 w/ Forza Badge & 4 Bars) ---
 	_tier_box = PanelContainer.new()
 	_tier_box.set_anchors_preset(Control.PRESET_CENTER)
-	_tier_box.offset_left = -610.0
-	_tier_box.offset_right = 610.0
-	_tier_box.offset_top = -285.0
-	_tier_box.offset_bottom = 285.0
+	_tier_box.offset_left = -490.0
+	_tier_box.offset_right = 490.0
+	_tier_box.offset_top = -275.0
+	_tier_box.offset_bottom = 275.0
 	_tier_box.add_theme_stylebox_override("panel", _make_panel_style())
 	add_child(_tier_box)
 
 	var t_outer := VBoxContainer.new()
-	t_outer.add_theme_constant_override("separation", 14)
+	t_outer.add_theme_constant_override("separation", 12)
 	_tier_box.add_child(t_outer)
 
 	var t_hdr := Label.new()
@@ -1267,9 +1387,11 @@ func _build_ui() -> void:
 	_tier_header_label.add_theme_color_override("font_color", Color(0.55, 0.85, 1.0, 0.95))
 	t_outer.add_child(_tier_header_label)
 
+	_tier_challenge_banner = _make_challenge_banner(t_outer)
+
 	var t_cols := HBoxContainer.new()
 	t_cols.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	t_cols.add_theme_constant_override("separation", 20)
+	t_cols.add_theme_constant_override("separation", 24)
 	t_outer.add_child(t_cols)
 
 	var t_list := VBoxContainer.new()
@@ -1293,15 +1415,10 @@ func _build_ui() -> void:
 	var t_right := VBoxContainer.new()
 	t_right.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	t_right.alignment = BoxContainer.ALIGNMENT_CENTER
-	t_right.add_theme_constant_override("separation", 12)
+	t_right.add_theme_constant_override("separation", 14)
 	t_cols.add_child(t_right)
 
 	_tier_badge = _create_league_badge_widget(t_right)
-
-	_tier_record_label = Label.new()
-	_tier_record_label.add_theme_font_size_override("font_size", 16)
-	t_right.add_child(_tier_record_label)
-
 	_tier_bars = _create_stat_bars_block(t_right)
 
 	_tier_blurb_label = Label.new()
@@ -1310,15 +1427,13 @@ func _build_ui() -> void:
 	_tier_blurb_label.add_theme_color_override("font_color", Color(0.75, 0.90, 1.0, 0.92))
 	t_right.add_child(_tier_blurb_label)
 
-	_tier_top10_box = _create_top10_preview_column(t_cols)
-
-	# --- 6. CUSTOM GARAGE (BUILD-A-DRONE SCREEN w/ Live Top 10) ---
+	# --- 6. CUSTOM GARAGE (BUILD-A-DRONE SCREEN) ---
 	_garage_box = PanelContainer.new()
 	_garage_box.set_anchors_preset(Control.PRESET_CENTER)
-	_garage_box.offset_left = -620.0
-	_garage_box.offset_right = 620.0
-	_garage_box.offset_top = -290.0
-	_garage_box.offset_bottom = 290.0
+	_garage_box.offset_left = -510.0
+	_garage_box.offset_right = 510.0
+	_garage_box.offset_top = -280.0
+	_garage_box.offset_bottom = 280.0
 	_garage_box.add_theme_stylebox_override("panel", _make_panel_style(Color(0.32, 0.84, 1.0, 0.65)))
 	add_child(_garage_box)
 
@@ -1338,13 +1453,15 @@ func _build_ui() -> void:
 	_garage_header_label.add_theme_color_override("font_color", Color(0.55, 0.85, 1.0, 0.95))
 	g_outer.add_child(_garage_header_label)
 
+	_garage_challenge_banner = _make_challenge_banner(g_outer)
+
 	var g_cols := HBoxContainer.new()
 	g_cols.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	g_cols.add_theme_constant_override("separation", 18)
+	g_cols.add_theme_constant_override("separation", 24)
 	g_outer.add_child(g_cols)
 
 	var g_left := VBoxContainer.new()
-	g_left.custom_minimum_size = Vector2(440.0, 0.0)
+	g_left.custom_minimum_size = Vector2(450.0, 0.0)
 	g_left.alignment = BoxContainer.ALIGNMENT_CENTER
 	g_left.add_theme_constant_override("separation", 10)
 	g_cols.add_child(g_left)
@@ -1380,7 +1497,7 @@ func _build_ui() -> void:
 		next_btn.pressed.connect(_step_garage_slot.bind(slot_idx, 1))
 		row.add_child(next_btn)
 
-	_garage_launch_btn = _make_menu_button("LAUNCH RACE", Vector2(432.0, 54.0))
+	_garage_launch_btn = _make_menu_button("LAUNCH RACE", Vector2(442.0, 54.0))
 	_garage_launch_btn.add_theme_color_override("font_color", Color(0.40, 1.0, 0.72, 1.0))
 	_garage_launch_btn.pressed.connect(_launch_custom_garage_race)
 	g_left.add_child(_garage_launch_btn)
@@ -1399,15 +1516,10 @@ func _build_ui() -> void:
 	var g_right := VBoxContainer.new()
 	g_right.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	g_right.alignment = BoxContainer.ALIGNMENT_CENTER
-	g_right.add_theme_constant_override("separation", 12)
+	g_right.add_theme_constant_override("separation", 14)
 	g_cols.add_child(g_right)
 
 	_garage_badge = _create_league_badge_widget(g_right)
-
-	_garage_record_label = Label.new()
-	_garage_record_label.add_theme_font_size_override("font_size", 16)
-	g_right.add_child(_garage_record_label)
-
 	_garage_bars = _create_stat_bars_block(g_right)
 
 	_garage_note_label = Label.new()
@@ -1415,60 +1527,143 @@ func _build_ui() -> void:
 	_garage_note_label.add_theme_font_size_override("font_size", 13)
 	g_right.add_child(_garage_note_label)
 
-	_garage_top10_box = _create_top10_preview_column(g_cols)
-
-	# --- 7. INTERACTIVE TOP-10 LEADERBOARD & GHOST PICKER / WATCH REPLAY ---
+	# --- 7. DEDICATED 6-COLUMN PAGED TRACK LEADERBOARDS (D / C / B / A / S / X) ---
 	_leaderboard_box = PanelContainer.new()
 	_leaderboard_box.set_anchors_preset(Control.PRESET_CENTER)
-	_leaderboard_box.offset_left = -460.0
-	_leaderboard_box.offset_right = 460.0
-	_leaderboard_box.offset_top = -305.0
-	_leaderboard_box.offset_bottom = 305.0
-	_leaderboard_box.add_theme_stylebox_override("panel", _make_panel_style(Color(0.35, 0.90, 1.0, 0.72)))
+	_leaderboard_box.offset_left = -618.0
+	_leaderboard_box.offset_right = 618.0
+	_leaderboard_box.offset_top = -316.0
+	_leaderboard_box.offset_bottom = 304.0
+	var lb_panel_sb := _make_panel_style(Color(0.35, 0.90, 1.0, 0.72))
+	lb_panel_sb.content_margin_left = 16.0
+	lb_panel_sb.content_margin_right = 16.0
+	lb_panel_sb.content_margin_top = 14.0
+	lb_panel_sb.content_margin_bottom = 14.0
+	_leaderboard_box.add_theme_stylebox_override("panel", lb_panel_sb)
 	add_child(_leaderboard_box)
 
 	var lb_outer := VBoxContainer.new()
-	lb_outer.add_theme_constant_override("separation", 12)
+	lb_outer.add_theme_constant_override("separation", 10)
 	_leaderboard_box.add_child(lb_outer)
 
+	var lb_top_bar := HBoxContainer.new()
+	lb_top_bar.alignment = BoxContainer.ALIGNMENT_CENTER
+	lb_top_bar.add_theme_constant_override("separation", 12)
+	lb_outer.add_child(lb_top_bar)
+
+	_leaderboard_btn_prev_page = _make_menu_button("[LB] Prev %d" % LB_PAGE_SIZE, Vector2(138.0, 34.0))
+	_leaderboard_btn_prev_page.focus_mode = Control.FOCUS_NONE
+	_leaderboard_btn_prev_page.add_theme_font_size_override("font_size", 14)
+	_leaderboard_btn_prev_page.pressed.connect(_step_lb_page.bind(-1))
+	_leaderboard_btn_prev_page.visible = false
+	lb_top_bar.add_child(_leaderboard_btn_prev_page)
+
 	_leaderboard_header_label = Label.new()
+	_leaderboard_header_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_leaderboard_header_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_leaderboard_header_label.add_theme_font_size_override("font_size", 28)
-	_leaderboard_header_label.text = "TOP 10 LEADERBOARD & GHOSTS"
-	lb_outer.add_child(_leaderboard_header_label)
+	_leaderboard_header_label.add_theme_font_size_override("font_size", 26)
+	_leaderboard_header_label.text = "TRACK LEADERBOARDS"
+	lb_top_bar.add_child(_leaderboard_header_label)
+
+	_leaderboard_btn_next_page = _make_menu_button("Next %d [RB]" % LB_PAGE_SIZE, Vector2(138.0, 34.0))
+	_leaderboard_btn_next_page.focus_mode = Control.FOCUS_NONE
+	_leaderboard_btn_next_page.add_theme_font_size_override("font_size", 14)
+	_leaderboard_btn_next_page.pressed.connect(_step_lb_page.bind(1))
+	_leaderboard_btn_next_page.visible = false
+	lb_top_bar.add_child(_leaderboard_btn_next_page)
 
 	_leaderboard_status_label = Label.new()
 	_leaderboard_status_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_leaderboard_status_label.add_theme_font_size_override("font_size", 15)
-	_leaderboard_status_label.add_theme_color_override("font_color", Color(0.70, 0.88, 1.0, 0.92))
+	_leaderboard_status_label.add_theme_color_override("font_color", Color(0.76, 0.90, 1.0, 0.95))
 	lb_outer.add_child(_leaderboard_status_label)
 
-	_leaderboard_rows_container = VBoxContainer.new()
-	_leaderboard_rows_container.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	_leaderboard_rows_container.add_theme_constant_override("separation", 6)
-	lb_outer.add_child(_leaderboard_rows_container)
+	# 6 Side-by-Side League Columns (D, C, B, A, S, X) x 10 selectable rows each
+	var lb_grid := HBoxContainer.new()
+	lb_grid.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	lb_grid.add_theme_constant_override("separation", 8)
+	lb_outer.add_child(lb_grid)
+
+	_lb_col_headers.clear()
+	_lb_cells.clear()
+	for c in range(GameState.LEAGUE_ORDER.size()):
+		var lg: String = GameState.LEAGUE_ORDER[c]
+		var lg_col: Color = GameState.get_league_color(lg)
+
+		var col_panel := PanelContainer.new()
+		col_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		col_panel.size_flags_vertical = Control.SIZE_EXPAND_FILL
+		var col_sb := _make_panel_style(Color(lg_col.r, lg_col.g, lg_col.b, 0.42))
+		col_sb.bg_color = Color(0.03, 0.05, 0.09, 0.86)
+		col_sb.content_margin_left = 6.0
+		col_sb.content_margin_right = 6.0
+		col_sb.content_margin_top = 8.0
+		col_sb.content_margin_bottom = 8.0
+		col_panel.add_theme_stylebox_override("panel", col_sb)
+		lb_grid.add_child(col_panel)
+
+		var col_v := VBoxContainer.new()
+		col_v.add_theme_constant_override("separation", 4)
+		col_panel.add_child(col_v)
+
+		var col_hdr := Label.new()
+		col_hdr.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		col_hdr.add_theme_font_size_override("font_size", 15)
+		col_hdr.add_theme_color_override("font_color", lg_col)
+		col_hdr.text = "%s LEAGUE" % lg
+		col_v.add_child(col_hdr)
+		_lb_col_headers.append(col_hdr)
+
+		var normal_sb := _make_lb_cell_style(Color(0.24, 0.34, 0.46, 0.35), Color(0.05, 0.08, 0.13, 0.72))
+		var hover_sb := _make_lb_cell_style(Color(lg_col.r, lg_col.g, lg_col.b, 0.70), Color(0.09, 0.14, 0.22, 0.88))
+		var focus_sb := _make_lb_cell_style(lg_col.lightened(0.20), Color(lg_col.r * 0.24, lg_col.g * 0.24, lg_col.b * 0.24, 0.95))
+		var disabled_sb := _make_lb_cell_style(Color(0.16, 0.20, 0.26, 0.16), Color(0.03, 0.05, 0.08, 0.35))
+
+		var col_cells: Array[Button] = []
+		for r in range(LB_PAGE_SIZE):
+			var cell := Button.new()
+			cell.custom_minimum_size = Vector2(0.0, 35.0)
+			cell.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			cell.size_flags_vertical = Control.SIZE_EXPAND_FILL
+			cell.alignment = HORIZONTAL_ALIGNMENT_LEFT
+			cell.clip_text = true
+			cell.add_theme_font_size_override("font_size", 12)
+			cell.add_theme_stylebox_override("normal", normal_sb)
+			cell.add_theme_stylebox_override("hover", hover_sb)
+			cell.add_theme_stylebox_override("pressed", focus_sb)
+			cell.add_theme_stylebox_override("focus", focus_sb)
+			cell.add_theme_stylebox_override("disabled", disabled_sb)
+			cell.focus_entered.connect(_select_lb_cell.bind(c, r))
+			cell.gui_input.connect(_on_lb_cell_gui_input.bind(c, r))
+			col_v.add_child(cell)
+			col_cells.append(cell)
+		_lb_cells.append(col_cells)
 
 	var lb_actions := HBoxContainer.new()
 	lb_actions.alignment = BoxContainer.ALIGNMENT_CENTER
-	lb_actions.add_theme_constant_override("separation", 14)
+	lb_actions.add_theme_constant_override("separation", 18)
 	lb_outer.add_child(lb_actions)
 
-	_leaderboard_btn_race = _make_menu_button("[A] Race vs. Ghost", Vector2(240.0, 46.0))
-	_leaderboard_btn_race.add_theme_font_size_override("font_size", 16)
-	_leaderboard_btn_race.add_theme_color_override("font_color", Color(0.40, 1.0, 0.72, 1.0))
-	_leaderboard_btn_race.pressed.connect(func() -> void: _on_leaderboard_race_ghost())
-	lb_actions.add_child(_leaderboard_btn_race)
+	_leaderboard_btn_race_ghost = _make_menu_button("[A] Race vs. Ghost", Vector2(230.0, 42.0))
+	_leaderboard_btn_race_ghost.focus_mode = Control.FOCUS_NONE
+	_leaderboard_btn_race_ghost.add_theme_font_size_override("font_size", 16)
+	_leaderboard_btn_race_ghost.add_theme_color_override("font_color", Color(0.36, 1.0, 0.68, 1.0))
+	_leaderboard_btn_race_ghost.pressed.connect(_on_leaderboard_race_ghost)
+	lb_actions.add_child(_leaderboard_btn_race_ghost)
 
-	_leaderboard_btn_watch = _make_menu_button("[X] Watch Ghost Replay", Vector2(240.0, 46.0))
-	_leaderboard_btn_watch.add_theme_font_size_override("font_size", 16)
-	_leaderboard_btn_watch.add_theme_color_override("font_color", Color(0.45, 0.90, 1.0, 1.0))
-	_leaderboard_btn_watch.pressed.connect(_on_leaderboard_watch_ghost)
-	lb_actions.add_child(_leaderboard_btn_watch)
+	_leaderboard_btn_race_time = _make_menu_button("[X] Race vs. Time", Vector2(230.0, 42.0))
+	_leaderboard_btn_race_time.focus_mode = Control.FOCUS_NONE
+	_leaderboard_btn_race_time.add_theme_font_size_override("font_size", 16)
+	_leaderboard_btn_race_time.add_theme_color_override("font_color", Color(1.0, 0.84, 0.30, 1.0))
+	_leaderboard_btn_race_time.pressed.connect(_on_leaderboard_race_time)
+	lb_actions.add_child(_leaderboard_btn_race_time)
 
-	_leaderboard_btn_solo = _make_menu_button("Ghost Racing: ON", Vector2(260.0, 46.0))
-	_leaderboard_btn_solo.add_theme_font_size_override("font_size", 15)
-	_leaderboard_btn_solo.pressed.connect(_on_leaderboard_toggle_solo)
-	lb_actions.add_child(_leaderboard_btn_solo)
+	_leaderboard_btn_watch_ghost = _make_menu_button("[Y] View Ghost", Vector2(230.0, 42.0))
+	_leaderboard_btn_watch_ghost.focus_mode = Control.FOCUS_NONE
+	_leaderboard_btn_watch_ghost.add_theme_font_size_override("font_size", 16)
+	_leaderboard_btn_watch_ghost.add_theme_color_override("font_color", Color(0.42, 0.90, 1.0, 1.0))
+	_leaderboard_btn_watch_ghost.pressed.connect(_on_leaderboard_watch_ghost)
+	lb_actions.add_child(_leaderboard_btn_watch_ghost)
 
 	# Bottom Footer Hint Bar
 	_footer_label = Label.new()

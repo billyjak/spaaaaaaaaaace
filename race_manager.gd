@@ -24,6 +24,9 @@ enum RaceState {
 
 const GhostDroneScript = preload("res://ghost_drone.gd")
 const GHOST_SAMPLE_INTERVAL: float = 0.05 # 20 Hz snapshot recording
+const SPLIT_DELTA_FLASH_DURATION: float = 2.6 # Hold 1.4s + smooth 1.2s fade-out
+const SPLIT_DELTA_FADE_TAIL: float = 1.2
+const SPLIT_DELTA_FULL_COLOR_S: float = 0.5 # Full green at -0.500s, full red at +0.500s
 
 @export var initial_countdown_seconds: float = 3.0
 @export var restart_countdown_seconds: float = 1.0
@@ -46,22 +49,28 @@ var _ship: RigidBody2D = null
 var _track: Node = null
 var _go_banner_timer: float = 0.0
 var _split_flash_timer: float = 0.0
+var _split_delta_timer: float = 0.0
+var _split_delta_base_color: Color = Color(0.76, 0.80, 0.84, 1.0)
+var _last_split_delta_s: float = 0.0
 var _wreck_reason_text: String = ""
 var _last_finish_is_best: bool = false
 var _last_finish_rank: int = -1
 var is_paused: bool = false
 
-# Ghost recording & playback state
+# Ghost recording, target splits & playback state
 var _ghost_drone: Node2D = null
 var _active_ghost_meta: Dictionary = {}
+var _active_target_meta: Dictionary = {}
 var _watch_ghost_mode: bool = false
 var _recorded_frames: Array = []
+var _recorded_splits: Array[float] = []
 var _ghost_sample_accum: float = 0.0
 
 # UI Nodes (built programmatically inside this full-rect Control so scene stays lightweight)
 var _timer_panel: PanelContainer = null
 var _timer_label: Label = null
 var _status_label: Label = null
+var _split_delta_label: Label = null
 var _split_label: Label = null
 var _countdown_label: Label = null
 var _backup_drones_label: Label = null
@@ -140,15 +149,22 @@ func _clear_ghost_drone() -> void:
 
 func _spawn_active_ghost() -> void:
 	_clear_ghost_drone()
+	_active_target_meta = {}
 	if _ship == null or _ship.get_parent() == null:
 		return
 	var gs := get_node_or_null("/root/GameState")
-	if gs == null or not gs.has_method("get_active_ghost_record"):
+	if gs == null:
 		return
 
 	var t_type: int = int(_track.active_track_type) if (_track != null and "active_track_type" in _track) else 1
 	var seed_val: int = int(_track.active_seed) if (_track != null and "active_seed" in _track) else 0
 	var league: String = str(_get_ship_build_stats().get("league", "D"))
+
+	if gs.has_method("get_active_target_record"):
+		_active_target_meta = gs.get_active_target_record(t_type, seed_val, league)
+
+	if not gs.has_method("get_active_ghost_record"):
+		return
 	var rec: Dictionary = gs.get_active_ghost_record(t_type, seed_val, league)
 	if rec.is_empty():
 		return
@@ -196,10 +212,13 @@ func begin_race(is_restart: bool) -> void:
 	backup_drones = maxi(starting_backup_drones, 0)
 	_go_banner_timer = 0.0
 	_split_flash_timer = 0.0
+	_split_delta_timer = 0.0
+	_last_split_delta_s = 0.0
 	_wreck_reason_text = ""
 	_last_finish_is_best = false
 	_last_finish_rank = -1
 	_recorded_frames.clear()
+	_recorded_splits.clear()
 	_ghost_sample_accum = 0.0
 
 	if _track != null and _track.has_method("set_active_checkpoint"):
@@ -245,6 +264,9 @@ func begin_race(is_restart: bool) -> void:
 		_finish_note_label.text = ""
 	if _split_label != null:
 		_split_label.text = ""
+	if _split_delta_label != null:
+		_split_delta_label.text = ""
+		_split_delta_label.visible = false
 	_update_hud()
 
 
@@ -325,6 +347,18 @@ func _process(delta: float) -> void:
 		_split_flash_timer = maxf(_split_flash_timer - delta, 0.0)
 		if _split_flash_timer <= 0.0 and _split_label != null:
 			_split_label.text = ""
+	if _split_delta_timer > 0.0:
+		_split_delta_timer = maxf(_split_delta_timer - delta, 0.0)
+		if _split_delta_label != null:
+			if _split_delta_timer <= 0.0:
+				_split_delta_label.text = ""
+				_split_delta_label.visible = false
+			else:
+				var alpha := clampf(_split_delta_timer / maxf(SPLIT_DELTA_FADE_TAIL, 0.05), 0.0, 1.0)
+				var c := _split_delta_base_color
+				c.a = alpha
+				_split_delta_label.add_theme_color_override("font_color", c)
+				_split_delta_label.visible = true
 
 	match state:
 		RaceState.COUNTDOWN_INITIAL, RaceState.COUNTDOWN_RESTART:
@@ -464,6 +498,36 @@ func _on_ship_wrecked(reason: String, impact_g: float) -> void:
 	_update_hud()
 
 
+func _flash_checkpoint_split_delta(split_index: int, current_time: float) -> void:
+	if _active_target_meta.is_empty() or _split_delta_label == null:
+		return
+	var target_splits: Variant = _active_target_meta.get("checkpoint_splits", [])
+	var target_t := -1.0
+	if target_splits is Array and split_index >= 0 and split_index < (target_splits as Array).size():
+		target_t = float((target_splits as Array)[split_index])
+	elif split_index == total_checkpoints and _active_target_meta.has("time"):
+		target_t = float(_active_target_meta["time"])
+	if target_t < 0.0:
+		return
+
+	var delta_s := current_time - target_t
+	_last_split_delta_s = delta_s
+	var gs := get_node_or_null("/root/GameState")
+	var txt := ""
+	var col := Color(0.76, 0.80, 0.84, 1.0)
+	if gs != null:
+		txt = gs.format_split_delta(delta_s)
+		col = gs.get_split_delta_color(delta_s, SPLIT_DELTA_FULL_COLOR_S)
+	else:
+		var sign_s := "+" if delta_s > 0.0 else "-"
+		txt = "%s%.3fs" % [sign_s, absf(delta_s)]
+	_split_delta_base_color = col
+	_split_delta_timer = SPLIT_DELTA_FLASH_DURATION
+	_split_delta_label.text = txt
+	_split_delta_label.add_theme_color_override("font_color", col)
+	_split_delta_label.visible = true
+
+
 func _on_checkpoint_crossed(gate_index: int) -> void:
 	if state != RaceState.RACING:
 		return
@@ -473,6 +537,8 @@ func _on_checkpoint_crossed(gate_index: int) -> void:
 		return
 
 	if gate_index < total_checkpoints:
+		_recorded_splits.append(race_time)
+		_flash_checkpoint_split_delta(gate_index, race_time)
 		next_gate_index += 1
 		if _track != null and _track.has_method("set_active_checkpoint"):
 			_track.set_active_checkpoint(next_gate_index)
@@ -486,6 +552,8 @@ func _on_checkpoint_crossed(gate_index: int) -> void:
 		_split_flash_timer = 1.6
 	else:
 		# Crossed Finish Gate after clearing all ordered checkpoints
+		_recorded_splits.append(race_time)
+		_flash_checkpoint_split_delta(total_checkpoints, race_time)
 		_complete_race()
 
 
@@ -513,16 +581,15 @@ func _complete_race() -> void:
 	var gs := get_node_or_null("/root/GameState")
 	if gs != null and gs.has_method("record_run_time_for_league"):
 		var res: Dictionary = gs.record_run_time_for_league(
-			t_type, seed_val, league, pi, weight_idx, build_code, race_time, _recorded_frames
+			t_type, seed_val, league, pi, weight_idx, build_code, race_time, _recorded_frames, _recorded_splits
 		)
 		_last_finish_is_best = bool(res["is_new_best"])
 		_last_finish_rank = int(res.get("rank", -1))
-		var prev_time: float = float(res["prev_time"])
-		if _last_finish_is_best:
-			if prev_time < INF:
-				delta_str = " (-%s)" % format_time(prev_time - race_time)
-		else:
-			delta_str = " (+%s)" % format_time(race_time - prev_time)
+		var compare_time: float = float(res["prev_time"])
+		if not _active_target_meta.is_empty():
+			compare_time = float(_active_target_meta.get("time", compare_time))
+		if compare_time < INF:
+			delta_str = " (%s)" % gs.format_split_delta(race_time - compare_time)
 		session_best_times[_current_record_key()] = res["best"]
 	else:
 		var key := _current_record_key()
@@ -620,12 +687,26 @@ func _show_finish_overlay(delta_str: String) -> void:
 		_finish_title_label.text = "FINISH!"
 		_finish_title_label.add_theme_color_override("font_color", Color(0.85, 0.96, 1.0, 1.0))
 
-	_finish_time_label.text = "%s%s" % [format_time(race_time), delta_str]
+	var time_display: String = str(gs.format_time_ms(race_time)) if gs != null else format_time(race_time)
+	_finish_time_label.text = "%s%s" % [time_display, delta_str]
 	var code_tag := (" [%s]" % code) if not code.is_empty() else ""
+	var best_display: String = str(gs.format_time_ms(best_t)) if gs != null else format_time(best_t)
+	var target_line := ""
+	if (
+		gs != null
+		and "challenge_mode" in gs
+		and (int(gs.challenge_mode) == int(gs.ChallengeMode.RACE_GHOST) or int(gs.challenge_mode) == int(gs.ChallengeMode.RACE_TIME))
+		and not _active_target_meta.is_empty()
+	):
+		var t_lg := str(_active_target_meta.get("league", "?"))
+		var t_code := str(_active_target_meta.get("build_code", ""))
+		var t_str: String = str(gs.format_time_ms(float(_active_target_meta.get("time", 0.0))))
+		target_line = "\nTarget (%s League): %s [%s]" % [t_lg, t_str, t_code]
+
 	_finish_details_label.text = (
 		"%s  #%d\n"
-		+ "Drone: %s%s  —  %s %d\n"
-		+ "Best (%s League): %s (%s%s)"
+		+ "Drone: %s%s  —  %s %d (Saved to %s League)\n"
+		+ "Best (%s League): %s (%s%s)%s"
 	) % [
 		track_label,
 		seed_val,
@@ -634,9 +715,11 @@ func _show_finish_overlay(delta_str: String) -> void:
 		league,
 		pi,
 		league,
-		format_time(best_t),
+		league,
+		best_display,
 		best_cls,
 		best_suffix,
+		target_line,
 	]
 
 	_finish_note_label.text = ""
@@ -650,6 +733,8 @@ func _on_race_ghost_pressed() -> void:
 	if gs != null:
 		gs.watch_ghost_mode = false
 		gs.ghost_enabled = true
+		if "challenge_mode" in gs:
+			gs.challenge_mode = gs.ChallengeMode.RACE_GHOST
 	begin_race(true)
 
 
@@ -743,13 +828,21 @@ func _update_hud() -> void:
 			var build_stats := _get_ship_build_stats()
 			var league: String = str(build_stats.get("league", "D"))
 			var pi: int = int(build_stats.get("pi", 100))
-			var best_rec: Dictionary = _get_active_best_record()
-			var best_text := (
-				"BEST (%s): %s" % [league, format_time(float(best_rec["time"]))]
-				if not best_rec.is_empty()
-				else "BEST (%s): --:--.--" % league
+			var gs := get_node_or_null("/root/GameState")
+			var is_explicit_target := (
+				gs != null
+				and "challenge_mode" in gs
+				and (int(gs.challenge_mode) == int(gs.ChallengeMode.RACE_GHOST) or int(gs.challenge_mode) == int(gs.ChallengeMode.RACE_TIME))
+				and not _active_target_meta.is_empty()
 			)
-			_status_label.text = "%s   |   %s %d   |   %s" % [cp_text, league, pi, best_text]
+			if is_explicit_target:
+				var t_lg := str(_active_target_meta.get("league", league))
+				var t_val := float(_active_target_meta.get("time", 0.0))
+				var mode_tag := "GHOST" if int(gs.challenge_mode) == int(gs.ChallengeMode.RACE_GHOST) else "TIME"
+				var t_str: String = str(gs.format_time_ms(t_val))
+				_status_label.text = "%s   |   %s %d   |   VS %s (%s): %s" % [cp_text, league, pi, mode_tag, t_lg, t_str]
+			else:
+				_status_label.text = "%s   |   %s %d" % [cp_text, league, pi]
 
 	if _backup_drones_label != null:
 		_backup_drones_label.text = "Backup Drones: %d" % backup_drones
@@ -844,7 +937,27 @@ func _build_ui() -> void:
 	_status_label.text = "CP 0 / 10   |   BEST: --:--.--"
 	timer_vbox.add_child(_status_label)
 
-	# 2. Split Flash Label right under the timer panel
+	# 2. Top-Middle Millisecond Checkpoint Split Delta (continuous grey -> green / red)
+	_split_delta_label = Label.new()
+	_split_delta_label.name = "SplitDeltaLabel"
+	_split_delta_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_split_delta_label.anchor_left = 0.5
+	_split_delta_label.anchor_right = 0.5
+	_split_delta_label.anchor_top = 0.0
+	_split_delta_label.anchor_bottom = 0.0
+	_split_delta_label.offset_left = -220.0
+	_split_delta_label.offset_right = 220.0
+	_split_delta_label.offset_top = 98.0
+	_split_delta_label.offset_bottom = 136.0
+	_split_delta_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_split_delta_label.add_theme_font_size_override("font_size", 28)
+	_split_delta_label.add_theme_color_override("font_outline_color", Color(0.02, 0.03, 0.06, 0.90))
+	_split_delta_label.add_theme_constant_override("outline_size", 5)
+	_split_delta_label.text = ""
+	_split_delta_label.visible = false
+	add_child(_split_delta_label)
+
+	# 3. Secondary Status / Damage / Checkpoint Info Flash Label
 	_split_label = Label.new()
 	_split_label.name = "SplitFlashLabel"
 	_split_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -854,10 +967,10 @@ func _build_ui() -> void:
 	_split_label.anchor_bottom = 0.0
 	_split_label.offset_left = -260.0
 	_split_label.offset_right = 260.0
-	_split_label.offset_top = 104.0
-	_split_label.offset_bottom = 134.0
+	_split_label.offset_top = 138.0
+	_split_label.offset_bottom = 166.0
 	_split_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_split_label.add_theme_font_size_override("font_size", 18)
+	_split_label.add_theme_font_size_override("font_size", 17)
 	_split_label.text = ""
 	add_child(_split_label)
 
