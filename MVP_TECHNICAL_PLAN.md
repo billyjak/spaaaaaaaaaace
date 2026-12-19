@@ -81,13 +81,61 @@
     * *Visuals:* Floating physical emitter buoys projecting a glowing translucent cyan-blue containment corridor in open space; edge-faded blue surface wash (clear down the middle so deep space shines through), subtle forward flow chevrons, dual-layer additive-glow energy rails, amber outer-wall warning kerbs on sharp hairpins, and a glowing Start/Finish gate.
     * *Boundary Physics (Future Mode):* Pure projected/AR course boundaries that the ship can **fly straight over** without crashing — instead incurring a **track-limits time penalty** while ordered **checkpoints** prevent corner-cutting/cheating. *(Currently solid collision remains enabled via `solid_walls` for MVP testing; switching to pass-through + time-penalty mode slots cleanly alongside the upcoming Checkpoint system.)*
 
-### Post-MVP Stretch Goals (Generational Space-Racing Roguelite)
-* **Generational Family Bloodline & Career Circuit:**
-  * Each run is a career across increasingly difficult, higher-payout racing leagues in a futuristic spectator sport; when a run ends, the next run continues as a **descendant in the same family line** carrying forward legacy unlocks/heirlooms.
-* **Part Manufacturers, Economy & Garage / Shop UI:**
+### Career Roguelite Architecture — The Sol Circuit (3-Act Structure)
+* **Core Premise & In-Universe Run Timer (Planetary Alignment):**
+  * **The Sol Circuit** is a system-wide championship held only during a **±7° alignment of the three inner planets and the Sun**, occurring on average **once every ~40 years**.
+  * Every run begins **12 years prior to alignment** as the solar system's qualifying hype ramps up—eliminating ludonarrative dissonance by giving each pilot a natural, finite career window instead of endless multi-decade careers.
+  * **Pilot Selection:** At run start, the player chooses a pilot with randomized traits, strengths, weaknesses, and a reasonable starting age (generally up to **~58**, retiring by **~70**).
+  * **Rare "Second Shot" Legacy Occurrence:** While pilots normally get only **one shot per lifetime**, on rare occasions a pilot who started their first Sol Circuit run very young (**ages 12–16**) can reappear ~40 years later (**around age 52–58**) as a separate second run—serving as a rare continuity event / Easter egg across runs.
+* **Three-Act Pacing & Turn-Based Risk/Reward Loop:**
+  * **Target Run Length:** **40 to 80 minutes** (⅔ to 1⅓ hours), with the average winning run peaking right around **60 minutes**.
+  * **3 Acts (~4 years each):** Framed around ~16 quarterly events per Act (~48 turns total; exact turn counts and pacing details to be tuned in playtesting).
+  * **Between-Event Decisions:** Each turn, the pilot spends limited time on risk/reward actions—entering races, negotiating or fulfilling sponsor deals, working at the shop for cash, investing in tech/R&D, or repairing/rebuilding—trying to maximize funds, reputation, and drone upgrades before the Act deadline.
+  * **Act Failure:** Failing to meet an Act's qualifying bar means missing the Sol Circuit alignment window, ending the run.
+* **Act-by-Act Progression Arc:**
+  * **Act 1 — Scrapyard / Open Qualifiers:**
+    * Starts in **cobbled-together, barely affordable mishmash drones** rather than purpose-built racers.
+    * **Zero Backup Stocks:** Crashing once knocks the pilot out of the race and forces them to spend precious turn time/money rebuilding.
+    * **Shady Bailouts:** Risky/shady backers can offer an emergency way back from a crash or setback in exchange for a cut of future winnings or future power.
+    * **Goal:** Place well enough to build fame and attract a sponsor—*or* grind enough cash to self-sponsor—into Act 2.
+    * **Weapons:** Absent or exceedingly rare (guns cost both money and weight, neither of which Act 1 pilots can easily afford).
+  * **Act 2 — Minor / Qualifying Leagues:**
+    * Unlocks **mid-tier, purpose-built racing technology** and **actual backup drone stocks**.
+    * Manage reputation to earn/retain sponsors, upgrade hardware, and qualify for the Major Leagues.
+    * **Weapons** enter the build economy as a genuine **money vs. mass** trade-off.
+  * **Act 3 — Major / Solar Leagues:**
+    * High-tier technology and full stocks; build system-wide prominence to earn entry into the Sol Circuit.
+  * **Final Boss — The Sol Circuit:**
+    * Acts as a *Slay the Spire*-style final boss after clearing all 3 Acts.
+    * **Multi-Race Points Championship** (e.g., 3 races total); accumulating the highest total points across the series wins the Sol Circuit and completes the run.
+* **Core Live Racing Architecture — Full Collision AI, "Consistently Inconsistent" Pilots & Tiered Aiming:**
+  * **Full Collision AI:** Live, physical AI opponents racing and colliding on track alongside the player (not limited to asynchronous ghost/time-trial heats), running on the exact same honest Newtonian physics and part math as the player.
+  * **"Consistently Inconsistent" AI Driving:** AI pilots must exhibit genuine **decision variance and realistic human-like mistakes** (e.g., initiating a flip-and-burn slightly too late and scraping or crashing into a wall, over-cooking a hairpin entry, varying apex lines)—never robotic perfection—so packs feel alive and believable.
+  * **Tiered Aiming & Targeting Computer Parity:**
+    * **Manual Hardpoint Aiming (Right Stick / No Targeting Computer):** Without a targeting computer, aiming in zero-G is inherently difficult; AI firing manually without a targeting computer must be **similarly inaccurate** to a human player aiming manually with the right stick.
+    * **Targeting Computers (Higher-Tech / Expensive Upgrades):** As players and AI invest in higher-tier Targeting Computers, lead prediction and tracking accuracy improve substantially—and **AI equipped with a Targeting Computer uses the exact same targeting logic/accuracy tier as a human player's ship**.
+  * **Weapons / Guns:** Real physical modules with both **monetary cost** and **mass/inertia penalties**—absent or exceedingly rare in Act 1, becoming strategic build choices in Acts 2–3 and the Sol Circuit.
+* **Unlimited Backend Part Architecture (Hardpoint-Socketed Loadouts & True Asymmetric CoM / Ballast):**
+  * **No Backend Part Cap:** Frontend slot limits are determined strictly by how many physical hardpoints a given hull carries, while the backend supports an **unlimited number of arbitrary attached parts** per ship (weapons, ballast, targeting computers, shields, radiators, chaff, extra tanks, etc.).
+  * **Per-Socket Asymmetric Mass & Ballast Physics:** Mounted parts attach to specific named hardpoint `Marker2D` sockets (`HardpointPort`, `HardpointStarboard`, `HardpointNose`, etc.) rather than spreading mass symmetrically across all mounts. Mounting a single asymmetric autocannon genuinely shifts live `_center_of_mass_m` (creating off-axis thrust torque) unless balanced with a **Ballast** module or opposing hardware on the opposite hardpoint.
+  * **Unified Part Pipeline:** Any `ShipPart` can optionally provide a `visual_scene` (`ShipModule` + collider) so unlimited mounted parts automatically inherit exact position-based mass, Parallel-Axis inertia, individual thermal tracking (`external_heat_kw`), breakapart debris, and generic `ShipLoadout` serialization (replacing fixed 4-slot build assumptions).
+* **Escalating Difficulty System (Heat / Ascension-Style):**
+  * A *Hades* **Heat** / *Slay the Spire* **Ascension**-style escalating difficulty modifier system for advanced runs once players master the base career (specific modifiers to be designed in a later detail pass).
+* **New MVP Definition & Incremental Build Roadmap (7 Steps):**
+  * **MVP Target:** A complete, playable end-to-end **Sol Circuit Career Run** (3 randomized pilots → 3 Acts with live inner-planet alignment indicator, Act 1 0-stock clunkers + Shady Bailout, Act 2–3 backup stocks/sponsors/weapons → live 4–6 ship collision AI + 2 prototype weapons → 3-race Sol Circuit points finale → Win/Loss summary; configurable turns/Act starting at ~6–8 for rapid testing before tuning to the 40–80 min / 60 min avg curve).
+  * **Step 0 — Unlimited Socketed Part Refactor & Shared Ship Base *(Completed)*:** Extracted `ship_base.gd` (shared physics/thermal/breakapart + `pilot_command` hook) beneath slim `player_ship.gd`; added `Hardpoint*` sockets across all 3 X-frame hulls (`2 / 4 / 6` sockets), unbounded `attached_parts` backend, `ModuleRole.HARDPOINT_MOUNT`, `BallastPart` + `ballast_module.tscn`, exact asymmetric CoM + off-axis main thruster torque (`r_engine × F_main`), and `GameState` attached-part PI integration.
+  * **Step 1 — First Live Newtonian AI Racer:** Subclass `ship_base.gd` into `ai_ship.gd` using the exact same honest physics, adding centerline lookahead, flip-and-burn braking, wall recovery, and "consistently inconsistent" human-like decision variance & mistakes. *Test gate: AI completes all tracks cleanly with realistic tier scaling and believable occasional errors.*
+  * **Step 2 — Multi-Ship Pack Racing, Collisions & Live Placement:** 4–6 ship starting grids, ship-to-ship physical collisions feeding into breakapart G-force physics, overtaking/separation steering, live position HUD (`1st / 6`), per-ship stock limits (`0` in Act 1 vs `1–3` in Acts 2–3), and placement/points finish screen.
+  * **Step 3 — Weapon Hardpoints, Ballast & Tiered Aiming (2 Prototype Guns):** Add `WeaponPart`, `BallastPart`, and `TargetingComputerPart` on hull hardpoint sockets; implement **Kinetic Autocannon** (recoil/impulse/shear) and **Thermal Laser** (feeding `ShipModule.external_heat_kw`); implement right-stick manual aiming (inaccurate for both human & unassisted AI) plus Targeting Computer parity.
+  * **Step 4 — Career Backbone (`CareerState`), Save/Load & Minimal Turn Hub:** Persistent `career_save.json`, 3-pilot selector, inner-planet alignment display, and 4 turn actions (**Race**, **Work Shop**, **Garage / Repair / Buy**, **Sponsor Deal** + **Shady Bailout** recovery).
+  * **Step 5 — Full 3-Act Progression, Sponsors & Qualification Gates:** Wire Act 1 (0-stock clunkers, unarmed, Fame-Sponsor or Cash self-fund exit) → Act 2 (backup stocks, mid-tier parts, sponsors, weapons) → Act 3 (full stocks, high-tier armed rivals) and Act deadline fail state.
+  * **Step 6 — The Sol Circuit Finale (3-Race Points Championship):** 3-race championship across varied track archetypes, cumulative points standings, between-heat repair/loadout tweaks, and Victory/Defeat career summary (logging retired pilots for future legacy hooks).
+  * **Step 7 — Pacing Tuning & Post-MVP Expansion:** Tune turns/economy to the 40–80 min (60 min avg) target; add Heat/Ascension escalating difficulty, expanded pilot traits, the rare **Second Shot (age 12–16 → ~58)** returning-pilot event, deeper sponsors, and expanded weapons/defenses/CMGs.
+* **Part Manufacturers, Economy & Core Tech-Tier Progression Rule:**
   * Prize money, manufacturer catalogs with distinct design philosophies (e.g., ultra-light composite makers, high-`I_sp` nuclear/fusion engine houses, high-torque RCS specialists), roguelite shop drafts between races, and an in-game Garage UI respecting `SizeClass` compatibility.
-* **Core Tech-Tier Progression Rule:**
-  * Moving up in tech tier (e.g., 1960s Chemical → Nuclear Thermal → MPD Plasma → Fusion Torch; Steel → Carbon-Composite; Hydrazine RCS → Plasma RCS) should improve **acceleration, fuel staying time, AND turn rate together** (achieved via lighter advanced materials + higher thrust density + higher `I_sp`), reserving heavy trade-off parts for specialized optional variants or weapons/defenses.
+  * Moving up in core tech tier (e.g., 1960s Chemical → Nuclear Thermal → MPD Plasma → Fusion Torch; Steel → Carbon-Composite; Hydrazine RCS → Plasma RCS) improves **acceleration, fuel staying time, AND turn rate together** (via lighter advanced materials + higher thrust density + higher `I_sp`), reserving heavy trade-off parts for specialized optional variants or weapons/defenses.
+* **Intentionally Deferred to Tuning / Detail Passes:**
+  * Exact turn count per Act, death-spiral economy tuning, specific pilot trait pools, sponsor contract terms, weapon stat sheets, and individual Heat/Ascension modifiers.
 * **Advanced Propulsion & Attitude Control Parts:**
   * Full tech-tree progression across all 3 ship classes: 1960s Chemical (`310 s`) → Nuclear Thermal (`~900 s`) → Magnetoplasmadynamic / MPD Plasma (`~1,800 s`) → Fusion Torch / Epstein-style Drives (`2,500+ s`).
   * **Control Moment Gyroscopes — CMGs (Alternative Attitude Control to RCS):**

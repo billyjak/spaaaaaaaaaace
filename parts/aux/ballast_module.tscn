@@ -1,0 +1,20 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="res://ship_module.gd" id="1_module"]
+
+[node name="BallastModule" type="Node2D"]
+z_index = 2
+script = ExtResource("1_module")
+role = 4
+hull_mass_weight = 0.0
+shear_g_limit = 28.0
+axial_strength_multiplier = 2.0
+tensile_g_limit = 320.0
+max_temp_c = 500.0
+specific_heat_kj_per_kg_c = 0.06
+natural_idle_heat_kw = 0.0
+hms_tap_fraction = 0.25
+
+[node name="Shape" type="Polygon2D" parent="."]
+color = Color(0.42, 0.45, 0.50, 1)
+polygon = PackedVector2Array(-2.5, -3.5, 2.5, -3.5, 2.5, 3.5, -2.5, 3.5)

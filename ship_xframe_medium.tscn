@@ -146,3 +146,15 @@ position = Vector2(-11.375, 0)
 
 [node name="AuxMountStarboard" type="Marker2D" parent="."]
 position = Vector2(11.375, 0)
+
+[node name="HardpointPortFore" type="Marker2D" parent="."]
+position = Vector2(-13.5, -4.5)
+
+[node name="HardpointStarboardFore" type="Marker2D" parent="."]
+position = Vector2(13.5, -4.5)
+
+[node name="HardpointPortAft" type="Marker2D" parent="."]
+position = Vector2(-13.5, 4.5)
+
+[node name="HardpointStarboardAft" type="Marker2D" parent="."]
+position = Vector2(13.5, 4.5)

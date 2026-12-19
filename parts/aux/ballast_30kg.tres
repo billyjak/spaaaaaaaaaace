@@ -1,0 +1,19 @@
+[gd_resource type="Resource" load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://parts/ballast_part.gd" id="1_ballast"]
+[ext_resource type="PackedScene" path="res://parts/aux/ballast_module.tscn" id="2_visual"]
+
+[resource]
+script = ExtResource("1_ballast")
+part_id = "ballast_30kg"
+part_name = "Tungsten Ballast (30 kg)"
+tech_tier = 1
+size_class = 3
+mass_kg = 30.0
+cost = 250
+description = "Heavy 30 kg dense counterweight bolted to an opposing hardpoint to cancel asymmetric weapon torque."
+visual_scene = ExtResource("2_visual")
+shear_g_limit = 28.0
+tensile_g_limit = 320.0
+max_temp_c = 500.0
+hms_tap_fraction = 0.25

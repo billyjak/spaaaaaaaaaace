@@ -10,6 +10,9 @@ extends Resource
 @export var rcs: RCSPart
 @export var hms: ShipPart
 @export var aux_parts: Array[ShipPart] = []
+## Unlimited socket-keyed or internal attachments:
+## Each item: { "part": ShipPart, "socket": String ("" = internal/offset), "local_offset_m": Vector2 }
+@export var attached_parts: Array[Dictionary] = []
 
 
 ## Returns human-readable warnings if any installed part doesn't match the hull's size class.

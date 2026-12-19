@@ -149,6 +149,9 @@ var selected_hull_tier: int = 1    # 1..4
 var selected_engine_tier: int = 1  # 1..4
 var selected_rcs_tier: int = 1     # 1..4
 var selected_hms_tier: int = 1     # 0 = None (Uncooled), 1..4 = HMS Tier
+## Unlimited socketed or internal attached parts for the active player loadout.
+## Each entry: { "part": ShipPart, "socket": String, "local_offset_m": Vector2 }
+var selected_attached_parts: Array[Dictionary] = []
 var launched_from_menu: bool = false
 var skip_title_screen: bool = false
 var show_telemetry: bool = false
@@ -245,6 +248,7 @@ func set_standard_loadout(weight_class: int, tech_tier: int) -> void:
 	selected_engine_tier = t
 	selected_rcs_tier = t
 	selected_hms_tier = t
+	selected_attached_parts.clear()
 
 
 func get_track_option_count() -> int:
@@ -809,7 +813,12 @@ static func get_league_color(league: String) -> Color:
 
 
 func _compute_raw_metrics(
-	size_idx: int, hull_tier: int, engine_tier: int, rcs_tier: int, hms_tier: int
+	size_idx: int,
+	hull_tier: int,
+	engine_tier: int,
+	rcs_tier: int,
+	hms_tier: int,
+	extra_attached_parts: Array = []
 ) -> Dictionary:
 	var s := clampi(size_idx, 0, 2)
 	var ht := clampi(hull_tier, 1, 4)
@@ -828,12 +837,30 @@ func _compute_raw_metrics(
 
 	var hms_mass := hms.mass_kg if hms != null else 0.0
 	var aux_mass := aux.mass_kg if aux != null else 0.0
-	var dry_mass := hull.mass_kg + thruster.mass_kg + rcs.mass_kg + hms_mass + aux_mass
+	var extra_mass := 0.0
+	var extra_inertia := 0.0
+	var r_i := XFRAME_INERTIA_RADIUS_M[s]
+	for item in extra_attached_parts:
+		var ap: ShipPart = null
+		var offset_r := r_i
+		if item is ShipPart:
+			ap = item as ShipPart
+		elif item is Dictionary and item.get("part", null) is ShipPart:
+			ap = item["part"] as ShipPart
+			var off_v: Variant = item.get("local_offset_m", null)
+			if off_v is Vector2 and (off_v as Vector2).length_squared() > 0.0001:
+				offset_r = (off_v as Vector2).length()
+		if ap != null:
+			var m_kg := maxf(ap.mass_kg, 0.0)
+			extra_mass += m_kg
+			extra_inertia += m_kg * offset_r * offset_r
+
+	var dry_mass := hull.mass_kg + thruster.mass_kg + rcs.mass_kg + hms_mass + aux_mass + extra_mass
 	var fuel_cap := hull.fuel_capacity_kg
 	var wet_mass := dry_mass + fuel_cap
 
-	var r_i := XFRAME_INERTIA_RADIUS_M[s]
-	var inertia_wet := wet_mass * r_i * r_i
+	var base_wet := wet_mass - extra_mass
+	var inertia_wet := base_wet * r_i * r_i + extra_inertia
 	var max_thrust_n := thruster.get_max_thrust_newtons(REF_THRUSTER_MASS, REF_THRUST_N, SQUARE_CUBE_EXP)
 	var rcs_nozzle_n := rcs.get_nozzle_thrust_newtons(REF_RCS_MASS, REF_RCS_NOZZLE_N, SQUARE_CUBE_EXP)
 	var rcs_torque := 4.0 * rcs_nozzle_n * XFRAME_RCS_LEVER_M[s]
@@ -976,10 +1003,15 @@ func _ensure_global_bounds() -> void:
 
 
 func compute_custom_ship_stats(
-	weight_class: int, hull_tier: int, engine_tier: int, rcs_tier: int, hms_tier: int
+	weight_class: int,
+	hull_tier: int,
+	engine_tier: int,
+	rcs_tier: int,
+	hms_tier: int,
+	extra_attached_parts: Array = []
 ) -> Dictionary:
 	_ensure_global_bounds()
-	var m := _compute_raw_metrics(weight_class, hull_tier, engine_tier, rcs_tier, hms_tier)
+	var m := _compute_raw_metrics(weight_class, hull_tier, engine_tier, rcs_tier, hms_tier, extra_attached_parts)
 	if m.is_empty():
 		return {}
 
