@@ -19,10 +19,19 @@ enum RaceState {
 	RACING,
 	WRECKED,
 	WATCHING_GHOST,
+	SPECTATING_AI,
 	FINISHED,
 }
 
 const GhostDroneScript = preload("res://ghost_drone.gd")
+const AIShipScript = preload("res://ai_ship.gd")
+const AI_PILOT_PROFILES: Array[Dictionary] = [
+	{"name": "Vega",    "skill": 0.90, "aggression": 0.72, "consistency": 0.85, "tint": Color(1.0, 0.76, 0.28, 1.0)},
+	{"name": "Kestrel", "skill": 0.82, "aggression": 0.84, "consistency": 0.65, "tint": Color(1.0, 0.42, 0.36, 1.0)},
+	{"name": "Orion",   "skill": 0.74, "aggression": 0.52, "consistency": 0.82, "tint": Color(0.48, 1.0, 0.44, 1.0)},
+	{"name": "Nyx",     "skill": 0.66, "aggression": 0.88, "consistency": 0.44, "tint": Color(0.84, 0.50, 1.0, 1.0)},
+	{"name": "Draco",   "skill": 0.52, "aggression": 0.48, "consistency": 0.48, "tint": Color(0.45, 0.88, 1.0, 1.0)},
+]
 const GHOST_SAMPLE_INTERVAL: float = 0.05 # 20 Hz snapshot recording
 const SPLIT_DELTA_FLASH_DURATION: float = 2.6 # Hold 1.4s + smooth 1.2s fade-out
 const SPLIT_DELTA_FADE_TAIL: float = 1.2
@@ -62,9 +71,13 @@ var _ghost_drone: Node2D = null
 var _active_ghost_meta: Dictionary = {}
 var _active_target_meta: Dictionary = {}
 var _watch_ghost_mode: bool = false
+var _spectate_ai_mode: bool = false
+var _spectate_ai_index: int = 0
+var _spectate_auto_switch_timer: float = 0.0
 var _recorded_frames: Array = []
 var _recorded_splits: Array[float] = []
 var _ghost_sample_accum: float = 0.0
+var _ai_rivals: Array[RigidBody2D] = []
 
 # UI Nodes (built programmatically inside this full-rect Control so scene stays lightweight)
 var _timer_panel: PanelContainer = null
@@ -74,6 +87,8 @@ var _split_delta_label: Label = null
 var _split_label: Label = null
 var _countdown_label: Label = null
 var _backup_drones_label: Label = null
+var _standings_panel: PanelContainer = null
+var _standings_label: Label = null
 var _pause_panel: PanelContainer = null
 var _btn_pause_resume: Button = null
 var _btn_pause_control_style: Button = null
@@ -191,6 +206,250 @@ func _spawn_active_ghost() -> void:
 	_ghost_drone = ghost
 
 
+func _clear_ai_rivals() -> void:
+	for ai in _ai_rivals:
+		if is_instance_valid(ai):
+			if ai.has_method("clear_debris"):
+				ai.clear_debris()
+			ai.queue_free()
+	_ai_rivals.clear()
+
+
+func _compute_grid_slot_transform(slot_index: int) -> Dictionary:
+	var spawn_pos: Vector2 = _track.get_spawn_position()
+	var spawn_rot: float = _track.get_spawn_rotation()
+	var row: int = slot_index / 2
+	var col: int = slot_index % 2
+	var lat_sign: float = -1.0 if col == 0 else 1.0
+	var lat_offset_px: float = 52.0
+	if row == 0 or not _track.has_method("sample_centerline_at_arc"):
+		var right_dir := Vector2.RIGHT.rotated(spawn_rot)
+		var fwd_dir := Vector2.UP.rotated(spawn_rot)
+		return {
+			"pos": spawn_pos + right_dir * (lat_sign * lat_offset_px) - fwd_dir * (float(row) * 95.0),
+			"rot": spawn_rot,
+		}
+	var start_arc := 0.0
+	if _track.has_method("project_world_to_track"):
+		var proj: Dictionary = _track.project_world_to_track(spawn_pos)
+		if bool(proj.get("valid", false)):
+			start_arc = float(proj["arc_px"])
+	var samp: Dictionary = _track.sample_centerline_at_arc(start_arc - float(row) * 95.0)
+	var c_pos: Vector2 = samp["pos_world"] as Vector2
+	var c_tan: Vector2 = samp["tangent"] as Vector2
+	var c_right: Vector2 = samp["right_normal"] as Vector2
+	var half_w: float = float(samp.get("half_width_px", 180.0))
+	var safe_lat := minf(lat_offset_px, maxf(half_w * 0.42, 34.0))
+	return {
+		"pos": c_pos + c_right * (lat_sign * safe_lat),
+		"rot": c_tan.angle() + PI * 0.5,
+	}
+
+
+func _spawn_exhibition_ai_rival() -> void:
+	_clear_ai_rivals()
+	if _watch_ghost_mode or _ship == null or _ship.get_parent() == null or _track == null:
+		return
+	var gs := get_node_or_null("/root/GameState")
+	if gs == null:
+		return
+	var ai_count := 0
+	if gs.has_method("get_effective_ai_rival_count"):
+		ai_count = int(gs.get_effective_ai_rival_count())
+	elif "exhibition_ai_rival" in gs and bool(gs.exhibition_ai_rival):
+		ai_count = 1
+	if _spectate_ai_mode and ai_count <= 0:
+		ai_count = 5
+	ai_count = clampi(ai_count, 0, AI_PILOT_PROFILES.size())
+	if ai_count <= 0:
+		return
+
+	var slot_offset := 0 if _spectate_ai_mode else 1
+	if not _spectate_ai_mode:
+		var p_slot := _compute_grid_slot_transform(0)
+		_ship.place_at_spawn(p_slot["pos"] as Vector2, float(p_slot["rot"]), true)
+		_ship.controls_locked = true
+		_ship.hold_at_start = true
+
+	var tiers: Dictionary = _ship.get_build_tiers() if _ship.has_method("get_build_tiers") else {
+		"size_idx": 0, "hull_tier": 1, "engine_tier": 1, "rcs_tier": 1, "hms_tier": 1
+	}
+	var world_parent := _ship.get_parent()
+	var seed_base: int = int(Time.get_ticks_usec() % 1000000)
+
+	for i in range(ai_count):
+		var prof: Dictionary = AI_PILOT_PROFILES[i % AI_PILOT_PROFILES.size()]
+		var grid_slot := _compute_grid_slot_transform(slot_offset + i)
+		var ai := RigidBody2D.new()
+		ai.name = "AIRival_%d" % (i + 1)
+		ai.gravity_scale = 0.0
+		ai.linear_damp = 0.0
+		ai.angular_damp = 0.0
+		ai.continuous_cd = RigidBody2D.CCD_MODE_CAST_RAY
+		ai.set_script(AIShipScript)
+		ai.add_to_group("ai_ships")
+
+		ai.starting_ship = int(tiers["size_idx"])
+		ai.starting_tier = int(tiers["hull_tier"])
+
+		if world_parent.is_node_ready():
+			world_parent.add_child(ai)
+		else:
+			world_parent.add_child.call_deferred(ai)
+
+		ai.track_node = _track
+		ai.configure_pilot(
+			str(prof["name"]),
+			float(prof["skill"]),
+			float(prof["aggression"]),
+			float(prof["consistency"]),
+			starting_backup_drones,
+			prof["tint"] as Color,
+			seed_base + (i + 1) * 7919
+		)
+		ai.equip_size_and_tiers(
+			int(tiers["size_idx"]),
+			int(tiers["hull_tier"]),
+			int(tiers["engine_tier"]),
+			int(tiers["rcs_tier"]),
+			int(tiers["hms_tier"])
+		)
+		ai.reset_ai_race_state(grid_slot["pos"] as Vector2, float(grid_slot["rot"]), starting_backup_drones)
+		ai.controls_locked = true
+		ai.hold_at_start = true
+		if ai.has_signal("ai_respawned") and not ai.ai_respawned.is_connected(_on_ai_respawned):
+			ai.ai_respawned.connect(_on_ai_respawned)
+		_ai_rivals.append(ai)
+
+	_spectate_ai_index = 0
+	_spectate_auto_switch_timer = 0.0
+
+
+func get_spectated_ai() -> RigidBody2D:
+	if not _spectate_ai_mode or _ai_rivals.is_empty():
+		return null
+	var idx := clampi(_spectate_ai_index, 0, _ai_rivals.size() - 1)
+	var candidate := _ai_rivals[idx]
+	if is_instance_valid(candidate):
+		return candidate
+	return null
+
+
+func cycle_spectate_ai(step: int) -> RigidBody2D:
+	if not _spectate_ai_mode or _ai_rivals.is_empty():
+		return null
+	var n := _ai_rivals.size()
+	var dir := 1 if step >= 0 else -1
+	for tries in range(n):
+		var cand_idx := posmod(_spectate_ai_index + dir * (tries + 1), n)
+		var cand := _ai_rivals[cand_idx]
+		if is_instance_valid(cand):
+			_spectate_ai_index = cand_idx
+			_spectate_auto_switch_timer = 0.0
+			_snap_camera_to_spectated_ai()
+			_update_hud()
+			return cand
+	return get_spectated_ai()
+
+
+func _snap_camera_to_spectated_ai() -> void:
+	var target := get_spectated_ai()
+	if target == null or _ship == null:
+		return
+	_ship.global_position = target.global_position
+	var cam := _ship.get_node_or_null("Camera2D")
+	if cam != null and cam.has_method("reset_snap"):
+		cam.reset_snap()
+
+
+func _on_ai_respawned(ai_ship: Node2D, _from_world_pos: Vector2, hold_s: float) -> void:
+	if not _spectate_ai_mode or _ship == null or ai_ship != get_spectated_ai():
+		return
+	var cam := _ship.get_node_or_null("Camera2D")
+	var cam_from_world := _ship.global_position
+	var cam_from_zoom := 1.0
+	if cam != null:
+		if cam.has_method("get_camera_world_center"):
+			cam_from_world = cam.get_camera_world_center()
+		cam_from_zoom = cam.zoom.x
+	_ship.global_position = ai_ship.global_position
+	if cam != null and cam.has_method("start_respawn_swoop"):
+		cam.start_respawn_swoop(cam_from_world, cam_from_zoom, maxf(hold_s, 0.35))
+
+
+func _is_ai_dnf(ai: RigidBody2D) -> bool:
+	if not is_instance_valid(ai):
+		return true
+	if "is_dnf" in ai and bool(ai.is_dnf):
+		return true
+	var wrecked: bool = ("is_wrecked" in ai and bool(ai.is_wrecked))
+	var backups: int = int(ai.ai_backup_drones) if ("ai_backup_drones" in ai) else 0
+	var done: bool = ("lap_completed" in ai and bool(ai.lap_completed))
+	return wrecked and backups <= 0 and not done
+
+
+func _compute_live_standings() -> Array[Dictionary]:
+	var entries: Array[Dictionary] = []
+	var track_len := 10000.0
+	if _track != null and "centerline_total_length" in _track:
+		track_len = maxf(float(_track.centerline_total_length), 1.0)
+
+	if not _spectate_ai_mode and not _watch_ghost_mode and _ship != null:
+		var p_arc := 0.0
+		if _track != null and _track.has_method("project_world_to_track"):
+			var p_proj: Dictionary = _track.project_world_to_track(_ship.global_position)
+			if bool(p_proj.get("valid", false)):
+				p_arc = float(p_proj["arc_px"])
+		var p_done := (state == RaceState.FINISHED)
+		var p_dnf := (state == RaceState.WRECKED and backup_drones <= 0)
+		entries.append({
+			"node": _ship,
+			"is_player": true,
+			"name": "YOU",
+			"finished": p_done,
+			"finish_time": race_time if p_done else INF,
+			"dnf": p_dnf,
+			"gate": next_gate_index,
+			"progress": float(next_gate_index) * track_len + p_arc,
+			"respawns": starting_backup_drones - backup_drones,
+			"mistakes": 0,
+		})
+
+	for ai in _ai_rivals:
+		if not is_instance_valid(ai):
+			continue
+		var a_done: bool = bool(ai.lap_completed) if ("lap_completed" in ai) else false
+		var a_ft: float = float(ai.lap_time_s) if ("lap_time_s" in ai) else INF
+		var a_gate: int = int(ai.next_gate_index) if ("next_gate_index" in ai) else 0
+		var a_arc: float = float(ai.current_arc_px) if ("current_arc_px" in ai) else 0.0
+		var a_dnf := _is_ai_dnf(ai)
+		entries.append({
+			"node": ai,
+			"is_player": false,
+			"name": str(ai.pilot_name) if ("pilot_name" in ai) else ai.name,
+			"finished": a_done,
+			"finish_time": a_ft if a_done else INF,
+			"dnf": a_dnf,
+			"gate": a_gate,
+			"progress": float(a_gate) * track_len + a_arc,
+			"respawns": int(ai.respawn_count) if ("respawn_count" in ai) else 0,
+			"mistakes": int(ai.mistake_count) if ("mistake_count" in ai) else 0,
+		})
+
+	entries.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		if bool(a["finished"]) != bool(b["finished"]):
+			return bool(a["finished"])
+		if bool(a["finished"]) and bool(b["finished"]):
+			return float(a["finish_time"]) < float(b["finish_time"])
+		if bool(a["dnf"]) != bool(b["dnf"]):
+			return not bool(a["dnf"])
+		if int(a["gate"]) != int(b["gate"]):
+			return int(a["gate"]) > int(b["gate"])
+		return float(a["progress"]) > float(b["progress"])
+	)
+	return entries
+
+
 func _set_player_hud_visibility(show_player_hud: bool) -> void:
 	if _backup_drones_label != null:
 		_backup_drones_label.visible = show_player_hud
@@ -198,6 +457,22 @@ func _set_player_hud_visibility(show_player_hud: bool) -> void:
 		var heat_panel := _ship.get_node_or_null("TelemetryLayer/HeatGaugePanel") as CanvasItem
 		if heat_panel != null:
 			heat_panel.visible = show_player_hud
+		var ctrl_lbl := _ship.get_node_or_null("TelemetryLayer/ControlsPanel/ControlsLabel") as Label
+		if ctrl_lbl != null:
+			if _spectate_ai_mode:
+				ctrl_lbl.text = (
+					"LB / RB (or Q / E): Switch AI Cam\n"
+					+ "D-Pad L/R or Tab: Switch AI Cam\n"
+					+ "Select: Restart AI Race\n"
+					+ "Start: Pause / Menu"
+				)
+			elif _watch_ghost_mode:
+				ctrl_lbl.text = (
+					"Select: Replay Ghost\n"
+					+ "Start: Pause / Menu"
+				)
+			elif _ship.has_method("_refresh_controls_hint"):
+				_ship._refresh_controls_hint()
 
 
 func begin_race(is_restart: bool) -> void:
@@ -206,6 +481,12 @@ func begin_race(is_restart: bool) -> void:
 
 	var gs := get_node_or_null("/root/GameState")
 	_watch_ghost_mode = bool(gs.watch_ghost_mode) if (gs != null and "watch_ghost_mode" in gs) else false
+	_spectate_ai_mode = (
+		not _watch_ghost_mode
+		and gs != null
+		and "spectate_ai_mode" in gs
+		and bool(gs.spectate_ai_mode)
+	)
 
 	next_gate_index = 0
 	race_time = 0.0
@@ -230,8 +511,10 @@ func begin_race(is_restart: bool) -> void:
 		_ship.hold_at_start = true
 
 	_spawn_active_ghost()
+	_spawn_exhibition_ai_rival()
 
 	if _watch_ghost_mode and _ghost_drone != null:
+		_spectate_ai_mode = false
 		_set_player_hud_visibility(false)
 		if _ship != null:
 			if _ship.has_method("set_spectator_hidden"):
@@ -242,8 +525,22 @@ func begin_race(is_restart: bool) -> void:
 				cam.reset_snap()
 		state = RaceState.WATCHING_GHOST
 		countdown_remaining = 0.0
+	elif _spectate_ai_mode and not _ai_rivals.is_empty():
+		_watch_ghost_mode = false
+		_set_player_hud_visibility(false)
+		if _ship != null:
+			if _ship.has_method("set_spectator_hidden"):
+				_ship.set_spectator_hidden(true)
+			_snap_camera_to_spectated_ai()
+		if is_restart:
+			state = RaceState.COUNTDOWN_RESTART
+			countdown_remaining = maxf(restart_countdown_seconds, 0.2)
+		else:
+			state = RaceState.COUNTDOWN_INITIAL
+			countdown_remaining = maxf(initial_countdown_seconds, 0.5)
 	else:
 		_watch_ghost_mode = false
+		_spectate_ai_mode = false
 		_set_player_hud_visibility(true)
 		if _ship != null and _ship.has_method("set_spectator_hidden"):
 			_ship.set_spectator_hidden(false)
@@ -314,6 +611,31 @@ func _on_pause_telemetry_pressed() -> void:
 	_refresh_pause_telemetry_button()
 
 
+func _input(event: InputEvent) -> void:
+	if is_paused or not _spectate_ai_mode or _ai_rivals.is_empty():
+		return
+	if state == RaceState.FINISHED:
+		return
+	var step := 0
+	if event is InputEventJoypadButton:
+		var jb := event as InputEventJoypadButton
+		if jb.pressed:
+			if jb.button_index == JOY_BUTTON_LEFT_SHOULDER or jb.button_index == JOY_BUTTON_DPAD_LEFT:
+				step = -1
+			elif jb.button_index == JOY_BUTTON_RIGHT_SHOULDER or jb.button_index == JOY_BUTTON_DPAD_RIGHT:
+				step = 1
+	elif event is InputEventKey:
+		var ke := event as InputEventKey
+		if ke.pressed and not ke.echo:
+			if ke.keycode == KEY_Q or ke.keycode == KEY_LEFT:
+				step = -1
+			elif ke.keycode == KEY_E or ke.keycode == KEY_RIGHT or ke.keycode == KEY_TAB:
+				step = 1
+	if step != 0:
+		get_viewport().set_input_as_handled()
+		cycle_spectate_ai(step)
+
+
 func _process(delta: float) -> void:
 	if _ship == null or _track == null:
 		_bind_scene_nodes()
@@ -362,16 +684,27 @@ func _process(delta: float) -> void:
 
 	match state:
 		RaceState.COUNTDOWN_INITIAL, RaceState.COUNTDOWN_RESTART:
+			if _spectate_ai_mode:
+				var watch_ai := get_spectated_ai()
+				if watch_ai != null and _ship != null:
+					_ship.global_position = watch_ai.global_position
 			countdown_remaining -= delta
 			if countdown_remaining <= 0.0:
 				countdown_remaining = 0.0
-				state = RaceState.RACING
 				_go_banner_timer = go_banner_duration
-				if _ship != null:
-					_ship.controls_locked = false
-					_ship.hold_at_start = false
-					if _ship.has_method("get_ghost_snapshot"):
-						_recorded_frames.append(_ship.get_ghost_snapshot(0.0, true))
+				if _spectate_ai_mode:
+					state = RaceState.SPECTATING_AI
+				else:
+					state = RaceState.RACING
+					if _ship != null:
+						_ship.controls_locked = false
+						_ship.hold_at_start = false
+						if _ship.has_method("get_ghost_snapshot"):
+							_recorded_frames.append(_ship.get_ghost_snapshot(0.0, true))
+				for ai in _ai_rivals:
+					if is_instance_valid(ai):
+						ai.controls_locked = false
+						ai.hold_at_start = false
 
 		RaceState.COUNTDOWN_RESPAWN:
 			# Race clock keeps running continuously through checkpoint respawns & camera swoop
@@ -405,6 +738,36 @@ func _process(delta: float) -> void:
 					_complete_ghost_replay()
 			else:
 				_complete_ghost_replay()
+
+		RaceState.SPECTATING_AI:
+			race_time += delta
+			var watched := get_spectated_ai()
+			if watched != null and _ship != null:
+				_ship.global_position = watched.global_position
+			# Check if all AI ships have finished or DNF'd
+			var all_done := not _ai_rivals.is_empty()
+			for ai in _ai_rivals:
+				if is_instance_valid(ai):
+					var a_done: bool = ("lap_completed" in ai and bool(ai.lap_completed))
+					if not a_done and not _is_ai_dnf(ai):
+						all_done = false
+						break
+			if all_done:
+				state = RaceState.FINISHED
+				_show_finish_overlay("")
+			elif watched == null or _is_ai_dnf(watched):
+				_spectate_auto_switch_timer += delta
+				if _spectate_auto_switch_timer >= 1.5:
+					_spectate_auto_switch_timer = 0.0
+					var st := _compute_live_standings()
+					for row in st:
+						var n: RigidBody2D = row["node"] as RigidBody2D
+						if not bool(row["dnf"]) and not bool(row["finished"]):
+							var found_idx := _ai_rivals.find(n)
+							if found_idx >= 0:
+								_spectate_ai_index = found_idx
+								_snap_camera_to_spectated_ai()
+								break
 
 		RaceState.FINISHED:
 			pass
@@ -662,6 +1025,38 @@ func _show_finish_overlay(delta_str: String) -> void:
 			_btn_restart.grab_focus()
 		return
 
+	if _spectate_ai_mode:
+		var standings := _compute_live_standings()
+		var winner_time := race_time
+		var winner_name := "AI"
+		if not standings.is_empty():
+			winner_name = str(standings[0]["name"])
+			if bool(standings[0]["finished"]):
+				winner_time = float(standings[0]["finish_time"])
+		_finish_title_label.text = "AI RACE COMPLETE — %s WINS!" % winner_name.to_upper()
+		_finish_title_label.add_theme_color_override("font_color", Color(1.0, 0.82, 0.30, 1.0))
+		_finish_time_label.text = str(gs.format_time_ms(winner_time)) if gs != null else format_time(winner_time)
+		var lines: PackedStringArray = PackedStringArray()
+		lines.append("%s  #%d  (%s)" % [track_label, seed_val, _get_ship_weight_class_label()])
+		for i in range(standings.size()):
+			var row: Dictionary = standings[i]
+			var pname := str(row["name"])
+			if bool(row["finished"]):
+				var ft_str: String = str(gs.format_time_ms(float(row["finish_time"]))) if gs != null else format_time(float(row["finish_time"]))
+				lines.append("P%d  %-8s  %s   (respawns:%d, mistakes:%d)" % [i + 1, pname, ft_str, int(row["respawns"]), int(row["mistakes"])])
+			else:
+				lines.append("P%d  %-8s  DNF (CP %d/%d)" % [i + 1, pname, int(row["gate"]), total_checkpoints])
+		_finish_details_label.text = "\n".join(lines)
+		if _btn_restart != null:
+			_btn_restart.text = "Run Again"
+		if _btn_race_ghost != null:
+			_btn_race_ghost.visible = false
+		_finish_note_label.text = ""
+		_finish_panel.visible = true
+		if _btn_restart != null:
+			_btn_restart.grab_focus()
+		return
+
 	if _btn_restart != null:
 		_btn_restart.text = "Restart"
 	if _btn_race_ghost != null:
@@ -812,6 +1207,11 @@ func _update_hud() -> void:
 	if _timer_label != null:
 		_timer_label.text = format_time(race_time)
 
+	var standings: Array[Dictionary] = []
+	if not _ai_rivals.is_empty():
+		standings = _compute_live_standings()
+	var watched_ai := get_spectated_ai()
+
 	if _status_label != null:
 		if _watch_ghost_mode:
 			var g_cls := str(_active_ghost_meta.get("ship_class", "Ghost"))
@@ -819,12 +1219,31 @@ func _update_hud() -> void:
 			var g_lg := str(_active_ghost_meta.get("league", "D"))
 			var g_time := float(_active_ghost_meta.get("time", 0.0))
 			_status_label.text = "GHOST REPLAY  |  %s [%s] (%s)  |  TARGET %s" % [g_cls, g_code, g_lg, format_time(g_time)]
+		elif _spectate_ai_mode and watched_ai != null:
+			var w_name: String = str(watched_ai.pilot_name) if ("pilot_name" in watched_ai) else watched_ai.name
+			var w_pos_rank := 1
+			for idx in range(standings.size()):
+				if standings[idx]["node"] == watched_ai:
+					w_pos_rank = idx + 1
+					break
+			var w_speed_ms: float = watched_ai.linear_velocity.length() / maxf(float(watched_ai.pixels_per_meter), 1.0)
+			var w_heat_pct: int = int(round(watched_ai.get_heat_fraction() * 100.0)) if watched_ai.has_method("get_heat_fraction") else 0
+			var w_gate: int = int(watched_ai.next_gate_index) if ("next_gate_index" in watched_ai) else 0
+			_status_label.text = "CAM: %s (P%d/%d)  |  CP %d/%d  |  %.0f m/s  |  Heat %d%%  |  [LB/RB] Switch" % [
+				w_name, w_pos_rank, _ai_rivals.size(), mini(w_gate, total_checkpoints), total_checkpoints, w_speed_ms, w_heat_pct
+			]
 		else:
 			var cp_text := (
 				"FINISH ARMED"
 				if next_gate_index >= total_checkpoints
 				else "CP %d / %d" % [next_gate_index, total_checkpoints]
 			)
+			var pos_prefix := ""
+			if not standings.is_empty():
+				for idx in range(standings.size()):
+					if bool(standings[idx]["is_player"]):
+						pos_prefix = "P%d/%d   |   " % [idx + 1, standings.size()]
+						break
 			var build_stats := _get_ship_build_stats()
 			var league: String = str(build_stats.get("league", "D"))
 			var pi: int = int(build_stats.get("pi", 100))
@@ -840,9 +1259,38 @@ func _update_hud() -> void:
 				var t_val := float(_active_target_meta.get("time", 0.0))
 				var mode_tag := "GHOST" if int(gs.challenge_mode) == int(gs.ChallengeMode.RACE_GHOST) else "TIME"
 				var t_str: String = str(gs.format_time_ms(t_val))
-				_status_label.text = "%s   |   %s %d   |   VS %s (%s): %s" % [cp_text, league, pi, mode_tag, t_lg, t_str]
+				_status_label.text = "%s%s   |   %s %d   |   VS %s (%s): %s" % [pos_prefix, cp_text, league, pi, mode_tag, t_lg, t_str]
 			else:
-				_status_label.text = "%s   |   %s %d" % [cp_text, league, pi]
+				_status_label.text = "%s%s   |   %s %d" % [pos_prefix, cp_text, league, pi]
+
+	if _standings_panel != null and _standings_label != null:
+		var show_standings := not standings.is_empty() and not _watch_ghost_mode
+		_standings_panel.visible = show_standings
+		if show_standings:
+			# Shift below TelemetryPanel if telemetry is currently visible
+			var tele_vis := false
+			if _ship != null:
+				var tp := _ship.get_node_or_null("TelemetryLayer/TelemetryPanel") as CanvasItem
+				if tp != null and tp.visible:
+					tele_vis = true
+			var top_y := 220.0 if tele_vis else 20.0
+			_standings_panel.offset_top = top_y
+			_standings_panel.offset_bottom = top_y + 20.0
+			var st_lines: PackedStringArray = PackedStringArray()
+			st_lines.append("RACE STANDINGS")
+			for i in range(standings.size()):
+				var row: Dictionary = standings[i]
+				var marker := "▶ " if (row["node"] == watched_ai or bool(row["is_player"])) else "  "
+				var pname := str(row["name"])
+				var prog_txt := ""
+				if bool(row["finished"]):
+					prog_txt = format_time(float(row["finish_time"]))
+				elif bool(row["dnf"]):
+					prog_txt = "DNF"
+				else:
+					prog_txt = "CP %d/%d" % [mini(int(row["gate"]), total_checkpoints), total_checkpoints]
+				st_lines.append("%sP%d  %-8s  %s" % [marker, i + 1, pname, prog_txt])
+			_standings_label.text = "\n".join(st_lines)
 
 	if _backup_drones_label != null:
 		_backup_drones_label.text = "Backup Drones: %d" % backup_drones
@@ -1014,6 +1462,30 @@ func _build_ui() -> void:
 	_backup_drones_label.add_theme_constant_override("outline_size", 4)
 	_backup_drones_label.text = "Backup Drones: %d" % starting_backup_drones
 	add_child(_backup_drones_label)
+
+	# 3c. Top-Left Live Pack Standings Panel (shown whenever AI rivals are racing)
+	_standings_panel = PanelContainer.new()
+	_standings_panel.name = "StandingsPanel"
+	_standings_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_standings_panel.anchor_left = 0.0
+	_standings_panel.anchor_right = 0.0
+	_standings_panel.anchor_top = 0.0
+	_standings_panel.anchor_bottom = 0.0
+	_standings_panel.offset_left = 20.0
+	_standings_panel.offset_top = 20.0
+	_standings_panel.offset_right = 270.0
+	_standings_panel.offset_bottom = 200.0
+	_standings_panel.grow_vertical = Control.GROW_DIRECTION_END
+	_standings_panel.add_theme_stylebox_override("panel", _make_panel_style(Color(1.0, 0.76, 0.30, 0.50)))
+	_standings_panel.visible = false
+	add_child(_standings_panel)
+
+	_standings_label = Label.new()
+	_standings_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_standings_label.add_theme_font_size_override("font_size", 14)
+	_standings_label.add_theme_color_override("font_color", Color(0.92, 0.96, 1.0, 0.96))
+	_standings_label.text = ""
+	_standings_panel.add_child(_standings_label)
 
 	# 4. Centered Pause Menu Overlay (Gamepad + Mouse navigable; active while SceneTree is paused)
 	_pause_panel = PanelContainer.new()

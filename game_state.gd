@@ -155,7 +155,12 @@ var selected_attached_parts: Array[Dictionary] = []
 var launched_from_menu: bool = false
 var skip_title_screen: bool = false
 var show_telemetry: bool = false
+var exhibition_ai_rival: bool = false
+var ai_rival_count: int = 0
+var spectate_ai_mode: bool = false
 var control_style: int = ControlStyle.POINT
+
+const AI_RIVAL_COUNT_OPTIONS: PackedInt32Array = [0, 1, 3, 5]
 
 # Ghost, Time Challenge & Replay state
 var challenge_mode: int = ChallengeMode.DEFAULT_PB
@@ -219,6 +224,48 @@ func set_show_telemetry(enabled: bool) -> void:
 func toggle_telemetry() -> bool:
 	set_show_telemetry(not show_telemetry)
 	return show_telemetry
+
+
+func toggle_exhibition_ai_rival() -> bool:
+	set_ai_rival_count(1 if ai_rival_count <= 0 else 0)
+	return exhibition_ai_rival
+
+
+func set_ai_rival_count(count: int) -> int:
+	ai_rival_count = clampi(count, 0, 5)
+	exhibition_ai_rival = ai_rival_count > 0
+	if ai_rival_count <= 0:
+		spectate_ai_mode = false
+	return ai_rival_count
+
+
+func cycle_ai_rival_count() -> int:
+	for i in range(AI_RIVAL_COUNT_OPTIONS.size()):
+		if AI_RIVAL_COUNT_OPTIONS[i] == ai_rival_count:
+			var next_val: int = AI_RIVAL_COUNT_OPTIONS[(i + 1) % AI_RIVAL_COUNT_OPTIONS.size()]
+			return set_ai_rival_count(next_val)
+	return set_ai_rival_count(AI_RIVAL_COUNT_OPTIONS[1])
+
+
+func set_spectate_ai_mode(enabled: bool) -> bool:
+	spectate_ai_mode = enabled
+	if spectate_ai_mode and ai_rival_count <= 0:
+		set_ai_rival_count(5)
+	return spectate_ai_mode
+
+
+func toggle_spectate_ai_mode() -> bool:
+	return set_spectate_ai_mode(not spectate_ai_mode)
+
+
+func get_effective_ai_rival_count() -> int:
+	if ai_rival_count > 0:
+		return ai_rival_count
+	if spectate_ai_mode:
+		return 5
+	if exhibition_ai_rival:
+		return 1
+	return 0
 
 
 func set_control_style(style: int) -> void:

@@ -2,6 +2,7 @@ extends StaticBody2D
 
 signal track_generated(seed_value: int, spawn_pos: Vector2, spawn_rot: float)
 signal checkpoint_crossed(gate_index: int)
+signal ship_checkpoint_crossed(ship: Node2D, gate_index: int)
 
 enum TrackType {
 	TYPE_1 = 1, ## Speedway: wide sweeping curves and long arcs
@@ -325,6 +326,109 @@ func _project_world_to_arc(world_pos: Vector2) -> float:
 			best_arc = _centerline_cum_dist[i] + a.distance_to(closest)
 
 	return best_arc
+
+
+## Fast centerline sample at `arc_dist` (wraps cleanly around Start/Finish):
+## returns { pos_world, tangent, right_normal, curvature_rad_per_px, abs_curvature }.
+func sample_centerline_at_arc(arc_dist: float) -> Dictionary:
+	var n := centerline_points.size()
+	if n < 3 or track_length_px <= 0.001 or _centerline_cum_dist.size() != n + 1:
+		return {
+			"pos_world": global_position,
+			"tangent": Vector2.UP,
+			"right_normal": Vector2.RIGHT,
+			"curvature_rad_per_px": 0.0,
+			"abs_curvature": 0.0,
+		}
+
+	var d := fposmod(arc_dist, track_length_px)
+	var step := clampf(sample_spacing * 1.2, 40.0, 120.0)
+	var p_curr := to_global(_sample_loop_at_arc(centerline_points, d))
+	var p_prev := to_global(_sample_loop_at_arc(centerline_points, d - step))
+	var p_next := to_global(_sample_loop_at_arc(centerline_points, d + step))
+
+	var t_in := (p_curr - p_prev).normalized()
+	var t_out := (p_next - p_curr).normalized()
+	var tangent := (p_next - p_prev).normalized()
+	if tangent.length_squared() < 0.0001:
+		tangent = Vector2.UP
+	var right_normal := Vector2(-tangent.y, tangent.x)
+	var d_angle := wrapf(t_out.angle() - t_in.angle(), -PI, PI)
+	var curv := d_angle / maxf(step, 1.0)
+	return {
+		"pos_world": p_curr,
+		"tangent": tangent,
+		"right_normal": right_normal,
+		"curvature_rad_per_px": curv,
+		"abs_curvature": absf(curv),
+	}
+
+
+## Projects `world_pos` onto the closed centerline (with optional O(1) local window around `hint_arc`),
+## returning { arc, center_world, tangent, right_normal, lateral_offset_px, half_width_px, track_length_px }.
+func project_world_to_track(world_pos: Vector2, hint_arc: float = -1.0) -> Dictionary:
+	var n := centerline_points.size()
+	if n < 3 or track_length_px <= 0.001 or _centerline_cum_dist.size() != n + 1:
+		return {
+			"arc": 0.0,
+			"center_world": world_pos,
+			"tangent": Vector2.UP,
+			"right_normal": Vector2.RIGHT,
+			"lateral_offset_px": 0.0,
+			"half_width_px": track_width * 0.5,
+			"track_length_px": 0.0,
+		}
+
+	var local_pos := to_local(world_pos)
+	var best_dist_sq := INF
+	var best_arc := 0.0
+
+	if hint_arc >= 0.0:
+		var d_hint := fposmod(hint_arc, track_length_px)
+		var lo := 0
+		var hi := n - 1
+		while lo < hi:
+			var mid := (lo + hi + 1) >> 1
+			if _centerline_cum_dist[mid] <= d_hint:
+				lo = mid
+			else:
+				hi = mid - 1
+		var win := mini(14, n / 2)
+		for offset in range(-win, win + 1):
+			var idx := posmod(lo + offset, n)
+			var a := centerline_points[idx]
+			var b := centerline_points[(idx + 1) % n]
+			var closest := Geometry2D.get_closest_point_to_segment(local_pos, a, b)
+			var d_sq := local_pos.distance_squared_to(closest)
+			if d_sq < best_dist_sq:
+				best_dist_sq = d_sq
+				best_arc = _centerline_cum_dist[idx] + a.distance_to(closest)
+
+	# Fall back to global scan if ship jumped far from hint
+	if best_dist_sq > track_width * track_width * 1.44:
+		best_dist_sq = INF
+		for i in n:
+			var a := centerline_points[i]
+			var b := centerline_points[(i + 1) % n]
+			var closest := Geometry2D.get_closest_point_to_segment(local_pos, a, b)
+			var d_sq := local_pos.distance_squared_to(closest)
+			if d_sq < best_dist_sq:
+				best_dist_sq = d_sq
+				best_arc = _centerline_cum_dist[i] + a.distance_to(closest)
+
+	var sample := sample_centerline_at_arc(best_arc)
+	var center_world: Vector2 = sample["pos_world"] as Vector2
+	var right_normal: Vector2 = sample["right_normal"] as Vector2
+	var lat_offset := (world_pos - center_world).dot(right_normal)
+	return {
+		"arc": best_arc,
+		"center_world": center_world,
+		"tangent": sample["tangent"] as Vector2,
+		"right_normal": right_normal,
+		"lateral_offset_px": lat_offset,
+		"half_width_px": track_width * 0.5,
+		"track_length_px": track_length_px,
+	}
 
 
 ## Projects `world_pos` onto the closed track centerline, advances `lookahead_px` forward
@@ -1835,8 +1939,12 @@ func _add_checkpoint_gate(gate_idx: int, arc_dist: float, is_finish: bool) -> vo
 
 
 func _on_checkpoint_body_entered(body: Node2D, gate_idx: int) -> void:
-	if body != null and body.name == "PlayerShip":
+	if body == null:
+		return
+	if body.name == "PlayerShip":
 		checkpoint_crossed.emit(gate_idx)
+	if body is RigidBody2D and body.has_method("get_build_tiers"):
+		ship_checkpoint_crossed.emit(body, gate_idx)
 
 
 func _rebuild_surface_mesh(outer_warn: PackedFloat32Array, inner_warn: PackedFloat32Array) -> void:

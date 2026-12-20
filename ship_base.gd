@@ -213,6 +213,7 @@ var _default_collision_mask: int = 1
 var _wreck_drifting_z: bool = false
 var _wreck_z_depth: float = 1.0
 var _wreck_z_vel: float = 0.0
+var _spawn_generation: int = 0
 
 # Discovered RCS nozzles in ship-local space. Each entry stores:
 #   "node": Node2D, "name": String, "pos_px": Vector2, "pos_m": Vector2,
@@ -222,6 +223,7 @@ var _rcs_nozzles: Array[Dictionary] = []
 
 
 func _ready() -> void:
+	add_to_group("ships")
 	_default_collision_layer = collision_layer
 	_default_collision_mask = collision_mask
 	contact_monitor = true
@@ -724,6 +726,7 @@ func place_at_spawn(
 	PhysicsServer2D.body_set_state(get_rid(), PhysicsServer2D.BODY_STATE_LINEAR_VELOCITY, Vector2.ZERO)
 	PhysicsServer2D.body_set_state(get_rid(), PhysicsServer2D.BODY_STATE_ANGULAR_VELOCITY, 0.0)
 	if refill_fuel:
+		_spawn_generation += 1
 		if clear_existing_debris:
 			clear_debris()
 		collision_layer = _default_collision_layer
@@ -743,7 +746,7 @@ func place_at_spawn(
 		current_heat_kj = 0.0
 		overburn_locked_out = false
 		is_overburning = false
-		if _hull_damaged or _active_hull_node == null:
+		if _hull_damaged or _active_hull_node == null or _modular_parts.is_empty():
 			_rebuild_hull_visuals(clear_existing_debris)
 			_refresh_all_stats()
 		else:
@@ -816,7 +819,7 @@ func abandon_current_drone_as_derelict() -> RigidBody2D:
 	_active_hull_node = null
 	_hide_visual_effects_recursive(hull_node)
 	hull_node.scale = Vector2.ONE
-	hull_node.modulate = Color.WHITE
+	hull_node.modulate = Color(hull_node.modulate.r, hull_node.modulate.g, hull_node.modulate.b, 1.0)
 	hull_node.z_index = 0
 	remove_child(hull_node)
 	hull_node.owner = null
@@ -880,7 +883,9 @@ func abandon_current_drone_as_derelict() -> RigidBody2D:
 	return derelict
 
 
-func _enter_wreck_z_drift(impact_speed_m_s: float = 6.0) -> void:
+func _enter_wreck_z_drift(impact_speed_m_s: float = 6.0, expected_gen: int = -1) -> void:
+	if expected_gen >= 0 and expected_gen != _spawn_generation:
+		return
 	if _wreck_drifting_z:
 		return
 	_wreck_drifting_z = true
@@ -1892,6 +1897,7 @@ func _integrate_forces(state: PhysicsDirectBodyState2D) -> void:
 
 			_pending_detach_ids[part_id] = true
 			call_deferred("_execute_detach_module", {
+				"spawn_gen": _spawn_generation,
 				"part_node": part_node,
 				"impact_g": impact_g,
 				"impact_speed_m_s": max_close_speed_m_s,
@@ -1934,13 +1940,13 @@ func _integrate_forces(state: PhysicsDirectBodyState2D) -> void:
 			# Already-uncontrollable drone (e.g. mid-flight thermal meltdown) just had its first impact:
 			# shatter on tank rupture or immediately drift away onto the Z-axis!
 			if fatal_reason == "HULL RUPTURE":
-				call_deferred("_execute_fatal_wreck", "HULL RUPTURE", fatal_g, state.linear_velocity, state.angular_velocity, false)
+				call_deferred("_execute_fatal_wreck", "HULL RUPTURE", fatal_g, state.linear_velocity, state.angular_velocity, false, true, _spawn_generation)
 			else:
-				call_deferred("_enter_wreck_z_drift", max_close_speed_m_s)
+				call_deferred("_enter_wreck_z_drift", max_close_speed_m_s, _spawn_generation)
 		elif not fatal_reason.is_empty():
 			is_wrecked = true
 			controls_locked = true
-			call_deferred("_execute_fatal_wreck", fatal_reason, fatal_g, state.linear_velocity, state.angular_velocity, true)
+			call_deferred("_execute_fatal_wreck", fatal_reason, fatal_g, state.linear_velocity, state.angular_velocity, true, true, _spawn_generation)
 
 		_ccd_hold_frames = 0
 		_prev_linear_velocity = state.linear_velocity
@@ -1982,6 +1988,9 @@ func _hide_visual_effects_recursive(node: Node) -> void:
 
 
 func _execute_detach_module(info: Dictionary) -> void:
+	var expected_gen: int = int(info.get("spawn_gen", -1))
+	if expected_gen >= 0 and expected_gen != _spawn_generation:
+		return
 	var part_node: Node2D = info["part_node"]
 	if not is_instance_valid(part_node) or _active_hull_node == null:
 		return
@@ -2107,8 +2116,11 @@ func _execute_fatal_wreck(
 	ship_vel_px: Vector2,
 	ship_ang_vel: float,
 	emit_wreck_signal: bool = true,
-	from_wall_impact: bool = true
+	from_wall_impact: bool = true,
+	expected_gen: int = -1
 ) -> void:
+	if expected_gen >= 0 and expected_gen != _spawn_generation:
+		return
 	_update_exhaust_visual(0.0, false)
 	var empty_throttles := PackedFloat32Array()
 	empty_throttles.resize(_rcs_nozzles.size())

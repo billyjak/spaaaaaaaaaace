@@ -5,6 +5,7 @@ extends Control
 @export var wall_width: float = 1.6
 @export var start_line_color: Color = Color(0.35, 1.0, 0.55, 0.95)
 @export var ship_color: Color = Color(1.0, 0.32, 0.32, 1.0)
+@export var ai_ship_color: Color = Color(1.0, 0.78, 0.24, 0.95)
 @export var ghost_color: Color = Color(0.32, 0.94, 1.0, 0.85)
 @export var ship_marker_size: float = 7.5
 @export var show_flip_burn_projection: bool = false
@@ -169,6 +170,33 @@ func _draw() -> void:
 		var g_tail := g_pos + Vector2(0.0, gs * 0.25).rotated(g_rot)
 		var g_stbd := g_pos + Vector2(gs * 0.65, gs * 0.7).rotated(g_rot)
 		draw_colored_polygon(PackedVector2Array([g_nose, g_stbd, g_tail, g_port]), ghost_color)
+
+	# Live AI rival chevrons (each tinted with its pilot hull color; watched AI highlighted with a white ring)
+	var watched_ai: Node2D = null
+	if _ship != null:
+		var rm := _ship.get_node_or_null("TelemetryLayer/RaceHUD")
+		if rm != null and rm.has_method("get_spectated_ai"):
+			watched_ai = rm.get_spectated_ai() as Node2D
+
+	if get_tree() != null:
+		for ai_node in get_tree().get_nodes_in_group("ai_ships"):
+			if ai_node is Node2D and is_instance_valid(ai_node) and (ai_node as Node2D).visible:
+				var ai_2d := ai_node as Node2D
+				var a_pos := world_to_minimap(ai_2d.global_position)
+				var a_rot := ai_2d.global_rotation
+				var is_watched := (ai_2d == watched_ai)
+				var asz := ship_marker_size * (1.12 if is_watched else 0.95)
+				var a_col := ai_ship_color
+				if "ai_hull_tint" in ai_2d:
+					var t_col: Color = ai_2d.ai_hull_tint
+					a_col = Color(t_col.r, t_col.g, t_col.b, 0.98)
+				if is_watched:
+					draw_arc(a_pos, asz * 1.45, 0.0, TAU, 18, Color(1.0, 1.0, 1.0, 0.92), 1.6, true)
+				var a_nose := a_pos + Vector2(0.0, -asz).rotated(a_rot)
+				var a_port := a_pos + Vector2(-asz * 0.65, asz * 0.7).rotated(a_rot)
+				var a_tail := a_pos + Vector2(0.0, asz * 0.25).rotated(a_rot)
+				var a_stbd := a_pos + Vector2(asz * 0.65, asz * 0.7).rotated(a_rot)
+				draw_colored_polygon(PackedVector2Array([a_nose, a_stbd, a_tail, a_port]), a_col)
 
 	# Directional ship marker (hidden while spectating a ghost replay)
 	var ship_hidden: bool = (_ship != null and "_spectator_hidden" in _ship and bool(_ship._spectator_hidden))

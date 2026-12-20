@@ -47,6 +47,8 @@ var _btn_custom_garage: Button = null
 var _btn_control_style: Button = null
 var _control_style_desc_label: Label = null
 var _btn_telemetry_toggle: Button = null
+var _btn_ai_rival_toggle: Button = null
+var _btn_spectate_ai_toggle: Button = null
 var _btn_quit: Button = null
 
 # Track screen widgets
@@ -320,6 +322,10 @@ func _refresh_challenge_banners() -> void:
 		or GameState.challenge_mode == GameState.ChallengeMode.RACE_TIME
 	)
 	var col := Color(0.38, 0.94, 1.0, 1.0) if GameState.challenge_mode == GameState.ChallengeMode.RACE_GHOST else Color(1.0, 0.84, 0.32, 1.0)
+	if not show_banner and GameState.spectate_ai_mode:
+		show_banner = true
+		txt = "SPECTATE AI RACE: Watching %d AI Drones Race This Build  (LB/RB to Switch Camera)" % GameState.get_effective_ai_rival_count()
+		col = Color(1.0, 0.78, 0.30, 1.0)
 	for lbl in [_weight_challenge_banner, _tier_challenge_banner, _garage_challenge_banner]:
 		if lbl != null:
 			(lbl as Label).visible = show_banner
@@ -345,6 +351,7 @@ func _show_screen(screen: Screen) -> void:
 			_footer_label.text = "D-Pad / Stick: Navigate   |   A: Select   |   B: Back"
 			_refresh_control_style_ui()
 			_refresh_telemetry_button()
+			_refresh_ai_rival_button()
 			if GameState.custom_build_mode and _btn_custom_garage != null:
 				_btn_custom_garage.grab_focus()
 			else:
@@ -417,6 +424,22 @@ func _refresh_track_preview(track_idx: int) -> void:
 func _refresh_telemetry_button() -> void:
 	if _btn_telemetry_toggle != null:
 		_btn_telemetry_toggle.text = "Show Telemetry: %s" % ("ON" if GameState.show_telemetry else "OFF")
+
+
+func _refresh_ai_rival_button() -> void:
+	var count := GameState.get_effective_ai_rival_count()
+	if _btn_ai_rival_toggle != null:
+		if count <= 0:
+			_btn_ai_rival_toggle.text = "AI Rivals (Live): OFF"
+		else:
+			_btn_ai_rival_toggle.text = "AI Rivals (Live): %d" % count
+	if _btn_spectate_ai_toggle != null:
+		if GameState.spectate_ai_mode:
+			_btn_spectate_ai_toggle.text = "Spectate AI Race: ON (%d AI)" % maxi(count, 1)
+			_btn_spectate_ai_toggle.add_theme_color_override("font_color", Color(1.0, 0.84, 0.32, 1.0))
+		else:
+			_btn_spectate_ai_toggle.text = "Spectate AI Race: OFF"
+			_btn_spectate_ai_toggle.remove_theme_color_override("font_color")
 
 
 func _refresh_control_style_ui() -> void:
@@ -1152,14 +1175,14 @@ func _build_ui() -> void:
 	_mode_box.set_anchors_preset(Control.PRESET_CENTER)
 	_mode_box.offset_left = -270.0
 	_mode_box.offset_right = 270.0
-	_mode_box.offset_top = -270.0
-	_mode_box.offset_bottom = 270.0
+	_mode_box.offset_top = -325.0
+	_mode_box.offset_bottom = 325.0
 	_mode_box.add_theme_stylebox_override("panel", _make_panel_style())
 	add_child(_mode_box)
 
 	var mode_v := VBoxContainer.new()
 	mode_v.alignment = BoxContainer.ALIGNMENT_CENTER
-	mode_v.add_theme_constant_override("separation", 14)
+	mode_v.add_theme_constant_override("separation", 12)
 	_mode_box.add_child(mode_v)
 
 	var mode_title := Label.new()
@@ -1205,7 +1228,21 @@ func _build_ui() -> void:
 	)
 	mode_v.add_child(_btn_telemetry_toggle)
 
-	_btn_quit = _make_menu_button("Quit", Vector2(410.0, 46.0))
+	_btn_ai_rival_toggle = _make_menu_button("AI Rivals (Live): OFF", Vector2(410.0, 44.0))
+	_btn_ai_rival_toggle.pressed.connect(func() -> void:
+		GameState.cycle_ai_rival_count()
+		_refresh_ai_rival_button()
+	)
+	mode_v.add_child(_btn_ai_rival_toggle)
+
+	_btn_spectate_ai_toggle = _make_menu_button("Spectate AI Race: OFF", Vector2(410.0, 44.0))
+	_btn_spectate_ai_toggle.pressed.connect(func() -> void:
+		GameState.toggle_spectate_ai_mode()
+		_refresh_ai_rival_button()
+	)
+	mode_v.add_child(_btn_spectate_ai_toggle)
+
+	_btn_quit = _make_menu_button("Quit", Vector2(410.0, 44.0))
 	_btn_quit.pressed.connect(func() -> void: get_tree().quit())
 	mode_v.add_child(_btn_quit)
 
