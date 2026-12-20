@@ -158,9 +158,12 @@ var show_telemetry: bool = false
 var exhibition_ai_rival: bool = false
 var ai_rival_count: int = 0
 var spectate_ai_mode: bool = false
+var selected_backup_drones: int = 3
 var control_style: int = ControlStyle.POINT
 
 const AI_RIVAL_COUNT_OPTIONS: PackedInt32Array = [0, 1, 3, 5]
+const BACKUP_STOCK_OPTIONS: PackedInt32Array = [0, 1, 2, 3]
+const RACE_POINTS_TABLE: PackedInt32Array = [10, 6, 4, 3, 2, 1]
 
 # Ghost, Time Challenge & Replay state
 var challenge_mode: int = ChallengeMode.DEFAULT_PB
@@ -266,6 +269,44 @@ func get_effective_ai_rival_count() -> int:
 	if exhibition_ai_rival:
 		return 1
 	return 0
+
+
+func set_backup_drones(count: int) -> int:
+	selected_backup_drones = clampi(count, 0, 5)
+	return selected_backup_drones
+
+
+func cycle_backup_drones() -> int:
+	for i in range(BACKUP_STOCK_OPTIONS.size()):
+		if BACKUP_STOCK_OPTIONS[i] == selected_backup_drones:
+			var next_val: int = BACKUP_STOCK_OPTIONS[(i + 1) % BACKUP_STOCK_OPTIONS.size()]
+			return set_backup_drones(next_val)
+	return set_backup_drones(BACKUP_STOCK_OPTIONS[0])
+
+
+static func get_points_for_placement(rank_1based: int, is_dnf: bool = false) -> int:
+	if is_dnf or rank_1based <= 0:
+		return 0
+	var idx := rank_1based - 1
+	if idx < RACE_POINTS_TABLE.size():
+		return int(RACE_POINTS_TABLE[idx])
+	return 0
+
+
+static func format_ordinal(rank_1based: int) -> String:
+	var n := maxi(rank_1based, 1)
+	var mod100 := n % 100
+	if mod100 >= 11 and mod100 <= 13:
+		return "%dTH" % n
+	match n % 10:
+		1:
+			return "%dST" % n
+		2:
+			return "%dND" % n
+		3:
+			return "%dRD" % n
+		_:
+			return "%dTH" % n
 
 
 func set_control_style(style: int) -> void:

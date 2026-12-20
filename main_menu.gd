@@ -49,6 +49,7 @@ var _control_style_desc_label: Label = null
 var _btn_telemetry_toggle: Button = null
 var _btn_ai_rival_toggle: Button = null
 var _btn_spectate_ai_toggle: Button = null
+var _btn_backup_stocks_toggle: Button = null
 var _btn_quit: Button = null
 
 # Track screen widgets
@@ -440,6 +441,14 @@ func _refresh_ai_rival_button() -> void:
 		else:
 			_btn_spectate_ai_toggle.text = "Spectate AI Race: OFF"
 			_btn_spectate_ai_toggle.remove_theme_color_override("font_color")
+	if _btn_backup_stocks_toggle != null:
+		var stocks := GameState.selected_backup_drones
+		if stocks == 0:
+			_btn_backup_stocks_toggle.text = "Backup Stocks: 0 (Act 1 Sudden-Death)"
+			_btn_backup_stocks_toggle.add_theme_color_override("font_color", Color(1.0, 0.45, 0.35, 1.0))
+		else:
+			_btn_backup_stocks_toggle.text = "Backup Stocks: %d" % stocks
+			_btn_backup_stocks_toggle.remove_theme_color_override("font_color")
 
 
 func _refresh_control_style_ui() -> void:
@@ -1175,14 +1184,14 @@ func _build_ui() -> void:
 	_mode_box.set_anchors_preset(Control.PRESET_CENTER)
 	_mode_box.offset_left = -270.0
 	_mode_box.offset_right = 270.0
-	_mode_box.offset_top = -325.0
-	_mode_box.offset_bottom = 325.0
+	_mode_box.offset_top = -355.0
+	_mode_box.offset_bottom = 355.0
 	_mode_box.add_theme_stylebox_override("panel", _make_panel_style())
 	add_child(_mode_box)
 
 	var mode_v := VBoxContainer.new()
 	mode_v.alignment = BoxContainer.ALIGNMENT_CENTER
-	mode_v.add_theme_constant_override("separation", 12)
+	mode_v.add_theme_constant_override("separation", 10)
 	_mode_box.add_child(mode_v)
 
 	var mode_title := Label.new()
@@ -1235,14 +1244,21 @@ func _build_ui() -> void:
 	)
 	mode_v.add_child(_btn_ai_rival_toggle)
 
-	_btn_spectate_ai_toggle = _make_menu_button("Spectate AI Race: OFF", Vector2(410.0, 44.0))
+	_btn_spectate_ai_toggle = _make_menu_button("Spectate AI Race: OFF", Vector2(410.0, 42.0))
 	_btn_spectate_ai_toggle.pressed.connect(func() -> void:
 		GameState.toggle_spectate_ai_mode()
 		_refresh_ai_rival_button()
 	)
 	mode_v.add_child(_btn_spectate_ai_toggle)
 
-	_btn_quit = _make_menu_button("Quit", Vector2(410.0, 44.0))
+	_btn_backup_stocks_toggle = _make_menu_button("Backup Stocks: 3", Vector2(410.0, 42.0))
+	_btn_backup_stocks_toggle.pressed.connect(func() -> void:
+		GameState.cycle_backup_drones()
+		_refresh_ai_rival_button()
+	)
+	mode_v.add_child(_btn_backup_stocks_toggle)
+
+	_btn_quit = _make_menu_button("Quit", Vector2(410.0, 42.0))
 	_btn_quit.pressed.connect(func() -> void: get_tree().quit())
 	mode_v.add_child(_btn_quit)
 

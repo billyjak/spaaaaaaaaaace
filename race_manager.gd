@@ -12,6 +12,8 @@ extends Control
 #   - Gamepad-navigable Finish Overlay (Restart / Main Menu)
 # ---------------------------------------------------------------------------
 
+signal race_finished(result: Dictionary)
+
 enum RaceState {
 	COUNTDOWN_INITIAL,
 	COUNTDOWN_RESTART,
@@ -64,6 +66,10 @@ var _last_split_delta_s: float = 0.0
 var _wreck_reason_text: String = ""
 var _last_finish_is_best: bool = false
 var _last_finish_rank: int = -1
+var _starting_stocks_this_race: int = 3
+var _player_dnf: bool = false
+var _dnf_overlay_timer: float = 0.0
+var _last_race_result: Dictionary = {}
 var is_paused: bool = false
 
 # Ghost recording, target splits & playback state
@@ -246,6 +252,13 @@ func _compute_grid_slot_transform(slot_index: int) -> Dictionary:
 	}
 
 
+func _get_active_backup_stock_limit() -> int:
+	var gs := get_node_or_null("/root/GameState")
+	if gs != null and "selected_backup_drones" in gs:
+		return maxi(int(gs.selected_backup_drones), 0)
+	return maxi(starting_backup_drones, 0)
+
+
 func _spawn_exhibition_ai_rival() -> void:
 	_clear_ai_rivals()
 	if _watch_ghost_mode or _ship == null or _ship.get_parent() == null or _track == null:
@@ -277,6 +290,7 @@ func _spawn_exhibition_ai_rival() -> void:
 	var world_parent := _ship.get_parent()
 	var seed_base: int = int(Time.get_ticks_usec() % 1000000)
 
+	var active_stocks := _get_active_backup_stock_limit()
 	for i in range(ai_count):
 		var prof: Dictionary = AI_PILOT_PROFILES[i % AI_PILOT_PROFILES.size()]
 		var grid_slot := _compute_grid_slot_transform(slot_offset + i)
@@ -303,7 +317,7 @@ func _spawn_exhibition_ai_rival() -> void:
 			float(prof["skill"]),
 			float(prof["aggression"]),
 			float(prof["consistency"]),
-			starting_backup_drones,
+			active_stocks,
 			prof["tint"] as Color,
 			seed_base + (i + 1) * 7919
 		)
@@ -314,7 +328,7 @@ func _spawn_exhibition_ai_rival() -> void:
 			int(tiers["rcs_tier"]),
 			int(tiers["hms_tier"])
 		)
-		ai.reset_ai_race_state(grid_slot["pos"] as Vector2, float(grid_slot["rot"]), starting_backup_drones)
+		ai.reset_ai_race_state(grid_slot["pos"] as Vector2, float(grid_slot["rot"]), active_stocks)
 		ai.controls_locked = true
 		ai.hold_at_start = true
 		if ai.has_signal("ai_respawned") and not ai.ai_respawned.is_connected(_on_ai_respawned):
@@ -400,8 +414,8 @@ func _compute_live_standings() -> Array[Dictionary]:
 			var p_proj: Dictionary = _track.project_world_to_track(_ship.global_position)
 			if bool(p_proj.get("valid", false)):
 				p_arc = float(p_proj["arc_px"])
-		var p_done := (state == RaceState.FINISHED)
-		var p_dnf := (state == RaceState.WRECKED and backup_drones <= 0)
+		var p_done := (state == RaceState.FINISHED and not _player_dnf)
+		var p_dnf := (_player_dnf or (state == RaceState.WRECKED and backup_drones <= 0))
 		entries.append({
 			"node": _ship,
 			"is_player": true,
@@ -411,7 +425,7 @@ func _compute_live_standings() -> Array[Dictionary]:
 			"dnf": p_dnf,
 			"gate": next_gate_index,
 			"progress": float(next_gate_index) * track_len + p_arc,
-			"respawns": starting_backup_drones - backup_drones,
+			"respawns": maxi(_starting_stocks_this_race - backup_drones, 0),
 			"mistakes": 0,
 		})
 
@@ -490,7 +504,11 @@ func begin_race(is_restart: bool) -> void:
 
 	next_gate_index = 0
 	race_time = 0.0
-	backup_drones = maxi(starting_backup_drones, 0)
+	_starting_stocks_this_race = _get_active_backup_stock_limit()
+	backup_drones = _starting_stocks_this_race
+	_player_dnf = false
+	_dnf_overlay_timer = 0.0
+	_last_race_result = {}
 	_go_banner_timer = 0.0
 	_split_flash_timer = 0.0
 	_split_delta_timer = 0.0
@@ -724,9 +742,13 @@ func _process(delta: float) -> void:
 			_step_ghost_and_recorder(delta)
 
 		RaceState.WRECKED:
-			# Never auto-respawn; race timer continues running until player manually respawns or restarts
+			# Never auto-respawn; race timer continues running until player manually respawns, restarts, or DNFs (0 stocks)
 			race_time += delta
 			_step_ghost_and_recorder(delta)
+			if _player_dnf:
+				_dnf_overlay_timer -= delta
+				if _dnf_overlay_timer <= 0.0:
+					_complete_player_dnf()
 
 		RaceState.WATCHING_GHOST:
 			race_time += delta
@@ -754,6 +776,7 @@ func _process(delta: float) -> void:
 						break
 			if all_done:
 				state = RaceState.FINISHED
+				_finalize_race_result()
 				_show_finish_overlay("")
 			elif watched == null or _is_ai_dnf(watched):
 				_spectate_auto_switch_timer += delta
@@ -849,6 +872,9 @@ func _on_ship_wrecked(reason: String, impact_g: float) -> void:
 		return
 	state = RaceState.WRECKED
 	_wreck_reason_text = reason
+	if backup_drones <= 0:
+		_player_dnf = true
+		_dnf_overlay_timer = 1.6
 	if _split_label != null:
 		if impact_g > 0.01:
 			_split_label.text = "%s (%.0f G)" % [reason, impact_g]
@@ -975,7 +1001,68 @@ func _complete_race() -> void:
 			_last_finish_rank = -1
 			delta_str = " (+%s)" % format_time(race_time - prev_time)
 
+	_finalize_race_result()
 	_show_finish_overlay(delta_str)
+
+
+func _complete_player_dnf() -> void:
+	if state == RaceState.FINISHED:
+		return
+	_player_dnf = true
+	state = RaceState.FINISHED
+	if _ship != null:
+		_ship.controls_locked = true
+		_ship.hold_at_start = false
+	_finalize_race_result()
+	_show_finish_overlay("")
+
+
+func get_last_race_result() -> Dictionary:
+	return _last_race_result
+
+
+func _finalize_race_result() -> Dictionary:
+	var gs := get_node_or_null("/root/GameState")
+	var standings: Array[Dictionary] = []
+	if not _ai_rivals.is_empty():
+		standings = _compute_live_standings()
+
+	var enriched: Array[Dictionary] = []
+	var player_rank := 1
+	var player_pts := 0
+	for i in range(standings.size()):
+		var row: Dictionary = (standings[i] as Dictionary).duplicate()
+		var rank_1 := i + 1
+		var is_dnf_row := bool(row.get("dnf", false))
+		var pts: int = 0
+		if gs != null and gs.has_method("get_points_for_placement"):
+			pts = int(gs.get_points_for_placement(rank_1, is_dnf_row))
+		else:
+			var fallback_pts: PackedInt32Array = [10, 6, 4, 3, 2, 1]
+			pts = int(fallback_pts[i]) if (not is_dnf_row and i < fallback_pts.size()) else 0
+		row["rank"] = rank_1
+		row["points"] = pts
+		enriched.append(row)
+		if bool(row.get("is_player", false)):
+			player_rank = rank_1
+			player_pts = pts
+
+	if enriched.is_empty():
+		player_rank = 0 if _player_dnf else 1
+		player_pts = 0 if _player_dnf else 10
+
+	_last_race_result = {
+		"is_ai_race": not _ai_rivals.is_empty(),
+		"is_spectate": _spectate_ai_mode,
+		"player_dnf": _player_dnf,
+		"player_placement": player_rank,
+		"player_points": player_pts,
+		"player_time": race_time,
+		"total_racers": maxi(enriched.size(), 1),
+		"standings": enriched,
+	}
+	race_finished.emit(_last_race_result)
+	return _last_race_result
 
 
 func _get_active_best_record() -> Dictionary:
@@ -1026,26 +1113,28 @@ func _show_finish_overlay(delta_str: String) -> void:
 		return
 
 	if _spectate_ai_mode:
-		var standings := _compute_live_standings()
+		var standings: Array = _last_race_result.get("standings", _compute_live_standings())
 		var winner_time := race_time
 		var winner_name := "AI"
 		if not standings.is_empty():
-			winner_name = str(standings[0]["name"])
-			if bool(standings[0]["finished"]):
-				winner_time = float(standings[0]["finish_time"])
+			var top_row: Dictionary = standings[0] as Dictionary
+			winner_name = str(top_row["name"])
+			if bool(top_row["finished"]):
+				winner_time = float(top_row["finish_time"])
 		_finish_title_label.text = "AI RACE COMPLETE — %s WINS!" % winner_name.to_upper()
 		_finish_title_label.add_theme_color_override("font_color", Color(1.0, 0.82, 0.30, 1.0))
 		_finish_time_label.text = str(gs.format_time_ms(winner_time)) if gs != null else format_time(winner_time)
 		var lines: PackedStringArray = PackedStringArray()
 		lines.append("%s  #%d  (%s)" % [track_label, seed_val, _get_ship_weight_class_label()])
 		for i in range(standings.size()):
-			var row: Dictionary = standings[i]
+			var row: Dictionary = standings[i] as Dictionary
 			var pname := str(row["name"])
+			var pts: int = int(row.get("points", 0))
 			if bool(row["finished"]):
 				var ft_str: String = str(gs.format_time_ms(float(row["finish_time"]))) if gs != null else format_time(float(row["finish_time"]))
-				lines.append("P%d  %-8s  %s   (respawns:%d, mistakes:%d)" % [i + 1, pname, ft_str, int(row["respawns"]), int(row["mistakes"])])
+				lines.append("P%d  %-8s  %s   +%d pts" % [i + 1, pname, ft_str, pts])
 			else:
-				lines.append("P%d  %-8s  DNF (CP %d/%d)" % [i + 1, pname, int(row["gate"]), total_checkpoints])
+				lines.append("P%d  %-8s  DNF (CP %d/%d)   0 pts" % [i + 1, pname, int(row["gate"]), total_checkpoints])
 		_finish_details_label.text = "\n".join(lines)
 		if _btn_restart != null:
 			_btn_restart.text = "Run Again"
@@ -1061,6 +1150,88 @@ func _show_finish_overlay(delta_str: String) -> void:
 		_btn_restart.text = "Restart"
 	if _btn_race_ghost != null:
 		_btn_race_ghost.visible = false
+
+	# Player DNF (wrecked with 0 backup drones left — Act 1 sudden-death or exhausted stocks)
+	if _player_dnf:
+		var reason_txt := _wreck_reason_text if not _wreck_reason_text.is_empty() else "DRONE LOST"
+		var is_ai_race := not _ai_rivals.is_empty()
+		_finish_title_label.text = "DNF — OUT OF DRONES (0 PTS)" if is_ai_race else "DNF — OUT OF DRONES"
+		_finish_title_label.add_theme_color_override("font_color", Color(1.0, 0.34, 0.28, 1.0))
+		var t_disp: String = str(gs.format_time_ms(race_time)) if gs != null else format_time(race_time)
+		_finish_time_label.text = "%s  (%s)" % [reason_txt, t_disp]
+		if is_ai_race:
+			var standings: Array = _last_race_result.get("standings", _compute_live_standings())
+			var dnf_lines: PackedStringArray = PackedStringArray()
+			dnf_lines.append("%s  #%d  —  Reached CP %d / %d" % [track_label, seed_val, next_gate_index, total_checkpoints])
+			for i in range(standings.size()):
+				var row: Dictionary = standings[i] as Dictionary
+				var marker := "▶ " if bool(row.get("is_player", false)) else "  "
+				var pname := str(row["name"])
+				var pts: int = int(row.get("points", 0))
+				if bool(row["finished"]):
+					var ft_str: String = str(gs.format_time_ms(float(row["finish_time"]))) if gs != null else format_time(float(row["finish_time"]))
+					dnf_lines.append("%sP%d  %-8s  %s   +%d pts" % [marker, i + 1, pname, ft_str, pts])
+				elif bool(row["dnf"]):
+					dnf_lines.append("%sP%d  %-8s  DNF (CP %d/%d)   0 pts" % [marker, i + 1, pname, int(row["gate"]), total_checkpoints])
+				else:
+					dnf_lines.append("%sP%d  %-8s  CP %d/%d (Racing)   +%d pts" % [marker, i + 1, pname, int(row["gate"]), total_checkpoints, pts])
+			_finish_details_label.text = "\n".join(dnf_lines)
+		else:
+			_finish_details_label.text = "%s  #%d\nDrone: %s  —  Reached CP %d / %d" % [
+				track_label, seed_val, _get_ship_weight_class_label(), next_gate_index, total_checkpoints
+			]
+		_finish_note_label.text = "0 backup drones remaining — rebuild or restart."
+		_finish_panel.visible = true
+		if _btn_restart != null:
+			_btn_restart.grab_focus()
+		return
+
+	# Player finished a Live Multi-Ship AI Pack Race -> show Placement, Championship Points & Standings!
+	if not _ai_rivals.is_empty():
+		var build_stats_ai := _get_ship_build_stats()
+		var lg_ai: String = str(build_stats_ai.get("league", "D"))
+		var pi_ai: int = int(build_stats_ai.get("pi", 100))
+		var p_rank: int = int(_last_race_result.get("player_placement", 1))
+		var p_pts: int = int(_last_race_result.get("player_points", 0))
+		var ord_str: String = str(gs.format_ordinal(p_rank)) if (gs != null and gs.has_method("format_ordinal")) else ("#%d" % p_rank)
+		_finish_title_label.text = "%s PLACE!  (+%d PTS)" % [ord_str, p_pts]
+		if p_rank == 1:
+			_finish_title_label.add_theme_color_override("font_color", Color(1.0, 0.84, 0.28, 1.0))
+		elif p_rank <= 3:
+			_finish_title_label.add_theme_color_override("font_color", Color(0.42, 0.94, 1.0, 1.0))
+		else:
+			_finish_title_label.add_theme_color_override("font_color", Color(0.85, 0.92, 0.98, 1.0))
+
+		var t_disp_ai: String = str(gs.format_time_ms(race_time)) if gs != null else format_time(race_time)
+		_finish_time_label.text = "%s%s" % [t_disp_ai, delta_str]
+
+		var standings_ai: Array = _last_race_result.get("standings", _compute_live_standings())
+		var ai_lines: PackedStringArray = PackedStringArray()
+		ai_lines.append("%s  #%d  —  %s (%s %d)" % [track_label, seed_val, _get_ship_weight_class_label(), lg_ai, pi_ai])
+		for i in range(standings_ai.size()):
+			var row: Dictionary = standings_ai[i] as Dictionary
+			var marker := "▶ " if bool(row.get("is_player", false)) else "  "
+			var pname := str(row["name"])
+			var pts: int = int(row.get("points", 0))
+			if bool(row["finished"]):
+				var ft_str: String = str(gs.format_time_ms(float(row["finish_time"]))) if gs != null else format_time(float(row["finish_time"]))
+				ai_lines.append("%sP%d  %-8s  %s   +%d pts" % [marker, i + 1, pname, ft_str, pts])
+			elif bool(row["dnf"]):
+				ai_lines.append("%sP%d  %-8s  DNF (CP %d/%d)   0 pts" % [marker, i + 1, pname, int(row["gate"]), total_checkpoints])
+			else:
+				ai_lines.append("%sP%d  %-8s  CP %d/%d (On Track)   +%d pts" % [marker, i + 1, pname, int(row["gate"]), total_checkpoints, pts])
+		_finish_details_label.text = "\n".join(ai_lines)
+
+		if _last_finish_is_best:
+			_finish_note_label.text = "NEW #1 %s LEAGUE RECORD!" % lg_ai
+		elif _last_finish_rank > 1 and _last_finish_rank <= 10:
+			_finish_note_label.text = "NEW TOP 10 (#%d) IN %s LEAGUE!" % [_last_finish_rank, lg_ai]
+		else:
+			_finish_note_label.text = "Lap saved to %s League" % lg_ai
+		_finish_panel.visible = true
+		if _btn_restart != null:
+			_btn_restart.grab_focus()
+		return
 
 	var build_stats := _get_ship_build_stats()
 	var league: String = str(build_stats.get("league", "D"))
@@ -1293,11 +1464,15 @@ func _update_hud() -> void:
 			_standings_label.text = "\n".join(st_lines)
 
 	if _backup_drones_label != null:
-		_backup_drones_label.text = "Backup Drones: %d" % backup_drones
-		if backup_drones > 0:
-			_backup_drones_label.add_theme_color_override("font_color", Color(0.84, 0.94, 1.0, 0.95))
+		if _starting_stocks_this_race <= 0:
+			_backup_drones_label.text = "Sudden Death — No Backup Drones"
+			_backup_drones_label.add_theme_color_override("font_color", Color(1.0, 0.46, 0.36, 0.95))
 		else:
-			_backup_drones_label.add_theme_color_override("font_color", Color(0.55, 0.60, 0.66, 0.78))
+			_backup_drones_label.text = "Backup Drones: %d" % backup_drones
+			if backup_drones > 0:
+				_backup_drones_label.add_theme_color_override("font_color", Color(0.84, 0.94, 1.0, 0.95))
+			else:
+				_backup_drones_label.add_theme_color_override("font_color", Color(1.0, 0.42, 0.32, 0.90))
 
 	if _countdown_label != null:
 		if state == RaceState.COUNTDOWN_INITIAL:
