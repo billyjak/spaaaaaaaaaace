@@ -1,4 +1,4 @@
-# SPAAAAAAAAAACE — Game Design & MVP Technical Implementation Plan
+# SPAAAAAAAAAACE (The Sol Circuit) — Game Design Document & Technical Plan
 
 ## 0. Current Progress & Next Session Queue
 
@@ -71,6 +71,16 @@
   * Exceeding the RC Receiver's G-limit (e.g. `150 G`) or losing a fatal core component triggers **DRONE LOST**.
 * **Checkpoint Drone Deployment (`Blink → READY → GO!`):**
   * Wreckage continues drifting naturally in space while the camera repositions to the last cleared checkpoint (or Start line) and a fresh replacement drone blinks in with a quick `READY → GO!` lock.
+
+### Art Direction & Visual Pipeline (2.5D Pre-Rendered Blender + Orbital Lighting)
+* **Chosen Aesthetic (*ΔV: Rings of Saturn*-Style Hard-Sci-Fi 2.5D):**
+  * **3D-Modeled, 2D-Rendered Ships & Modules:** All spacecraft hulls, structural trusses, thrusters, RCS pods, weapons, ballast, and track hardware are modeled as hard-surface 3D objects in **Blender** using rounded, cylindrical, domed, and beveled geometry (never flat pancake boxes) so surface curvature catches directional light cleanly at every rotation.
+  * **Per-Module Albedo + 3D Normal Map Pipeline (`tools/render_topdown.py`):** Each individual swappable/breakable module is rendered straight top-down through an orthographic camera into two aligned transparent PNGs — a clean flat **Albedo** texture (with subtle crevice AO, zero directional shadows baked in) and a **3D Normal Map** — keeping full modular garage swapping and tumbling zero-G breakapart debris 100% dynamic inside Godot 2D.
+  * **Lighting Model (Unidirectional Sun + Track Lights + Ship-Local Glow):**
+    * **Single Parallel Orbital Sun:** A harsh, unidirectional parallel Sun shining from a low side angle creates unmistakable high-contrast sunlit vs. vacuum-shadow sides across cylindrical hulls and tumbling debris as ships rotate 360°.
+    * **Track-Side Local Lighting:** Illuminated track features (emitter buoys, gate beacons, industrial floodlights, hairpin warning kerbs) provide localized pools of light around the course so ships pick up dynamic colored bounce/highlights as they race past.
+    * **Ship-Local Effects & Live Thermal Shader:** Real engine exhaust plumes cast localized glow onto rear engine cowlings, laser impacts flash on struck modules, and a shared blackbody thermal shader drives live per-module cherry-red → white-hot incandescence directly from each `ShipModule`'s `temp_c`.
+  * **Production Timing:** Keep fast placeholder geometry active through the playable MVP milestones (Steps 3–6) so all final hull footprints, hardpoints, and part lists are locked before investing in full Blender art production.
 
 ### Track Technology Progression & Boundary Physics (Post-MVP Career Synergy)
 * **League Tech Escalation:** As the player progresses through higher-paying circuits in a generational run and unlocks faster ship tiers, the race venues themselves upgrade in track technology — changing both **visual aesthetic** and **how the ship physically interacts with track edges**:
