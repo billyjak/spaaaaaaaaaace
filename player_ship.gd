@@ -22,8 +22,8 @@ func _ready() -> void:
 	if gs != null and gs.has_signal("control_style_changed"):
 		if not gs.control_style_changed.is_connected(_on_control_style_changed):
 			gs.control_style_changed.connect(_on_control_style_changed)
-	_refresh_controls_hint()
 	super._ready()
+	_refresh_controls_hint()
 
 
 func _init_starting_loadout() -> void:
@@ -34,8 +34,10 @@ func _init_starting_loadout() -> void:
 		_engine_tier = clampi(int(gs.selected_engine_tier), 1, 4)
 		_rcs_tier = clampi(int(gs.selected_rcs_tier), 1, 4)
 		_hms_tier = clampi(int(gs.selected_hms_tier), 0, 4)
+		var tc_tier := clampi(int(gs.selected_targeting_tier), 0, 4) if "selected_targeting_tier" in gs else 0
+		targeting_auto_fire = bool(gs.targeting_auto_fire) if "targeting_auto_fire" in gs else false
 		var extra_parts: Array = gs.selected_attached_parts if "selected_attached_parts" in gs else []
-		equip_size_and_tiers(_active_size_index, _hull_tier, _engine_tier, _rcs_tier, _hms_tier, extra_parts)
+		equip_size_and_tiers(_active_size_index, _hull_tier, _engine_tier, _rcs_tier, _hms_tier, extra_parts, tc_tier)
 		return
 	super._init_starting_loadout()
 
@@ -58,18 +60,36 @@ func _refresh_controls_hint() -> void:
 			stick_line = "L-Stick: Turn (CCW/CW)"
 		2:
 			stick_line = "L-Stick: Free Spin"
+	var weapon_lines := ""
+	if has_weapons():
+		if has_targeting_computer():
+			var af_tag := "AUTO-FIRE" if targeting_auto_fire else "Hold LT"
+			weapon_lines = "LT / Space: Fire (%s)\n" % af_tag
+			if has_turret_weapon():
+				weapon_lines += "FCS T%d Lock (R-Stick Override)\n" % get_targeting_tier()
+		else:
+			weapon_lines = "LT / Space: Fire Weapons\n"
+			if has_turret_weapon():
+				weapon_lines += "R-Stick: Aim Turrets\n"
 	_controls_label.text = (
 		"%s\n"
 		+ "RT: Main Thruster\n"
+		+ "%s"
 		+ "A: Overburn\n"
 		+ "LB: Stabilize\n"
 		+ "B: Respawn\n"
 		+ "Select: Restart\n"
 		+ "Start: Menu"
-	) % stick_line
+	) % [stick_line, weapon_lines]
 
 
 func _on_before_physics_step(_delta: float) -> void:
+	var gs := get_node_or_null("/root/GameState")
+	if gs != null and "targeting_auto_fire" in gs:
+		var want_af := bool(gs.targeting_auto_fire)
+		if targeting_auto_fire != want_af:
+			targeting_auto_fire = want_af
+			_refresh_controls_hint()
 	if not dev_hotkeys_enabled:
 		return
 	if InputMap.has_action("cycle_ship_size") and Input.is_action_just_pressed("cycle_ship_size"):
@@ -96,22 +116,38 @@ func _on_before_physics_step(_delta: float) -> void:
 		_reset_module_thermals()
 
 
+func _get_raw_stick_vector(neg_x: StringName, pos_x: StringName, neg_y: StringName, pos_y: StringName) -> Vector2:
+	# Read raw per-axis strengths (bypassing Godot's axial InputMap deadzones) so ShipBase
+	# applies a single true circular (radial) deadzone with full continuous 360° precision
+	# and zero snapping to the 4 cardinal directions (Up/Down/Left/Right).
+	if not (InputMap.has_action(neg_x) and InputMap.has_action(pos_x) and InputMap.has_action(neg_y) and InputMap.has_action(pos_y)):
+		return Vector2.ZERO
+	return Vector2(
+		Input.get_action_raw_strength(pos_x) - Input.get_action_raw_strength(neg_x),
+		Input.get_action_raw_strength(pos_y) - Input.get_action_raw_strength(neg_y)
+	)
+
+
 func _get_pilot_command(_delta: float) -> Dictionary:
 	var trigger := Input.get_action_strength("boost")
 	var overburn_pressed := (
 		(InputMap.has_action("overburn") and Input.is_action_pressed("overburn"))
 		or (InputMap.has_action(" overburn") and Input.is_action_pressed(" overburn"))
 	)
-	var stick := Vector2(
-		Input.get_axis("look_left", "look_right"),
-		Input.get_axis("look_up", "look_down")
-	)
+	var stick := _get_raw_stick_vector(&"look_left", &"look_right", &"look_up", &"look_down")
 	var stabilize_pressed := Input.is_action_pressed("stabilize_momentum")
+	var fire_weapons_pressed := (
+		InputMap.has_action("fire_weapons")
+		and (Input.get_action_strength("fire_weapons") > 0.25 or Input.is_action_pressed("fire_weapons"))
+	)
+	var aim_stick := _get_raw_stick_vector(&"aim_left", &"aim_right", &"aim_up", &"aim_down")
 	return {
 		"throttle": trigger,
 		"overburn": overburn_pressed,
 		"stick": stick,
 		"stabilize": stabilize_pressed,
+		"fire_weapons": fire_weapons_pressed,
+		"aim_stick": aim_stick,
 	}
 
 
@@ -148,10 +184,16 @@ func _update_telemetry() -> void:
 		else "NONE (UNCOOLED)"
 	)
 	var attach_line := ""
+	if has_targeting_computer():
+		var tc_name := installed_targeting_computer.part_name
+		var af_s := "AUTO" if targeting_auto_fire else "MANUAL LT"
+		attach_line += "\nFCS: [T%d] %s (%s)" % [get_targeting_tier(), tc_name, af_s]
 	if not attached_parts.is_empty():
-		attach_line = "\nMOUNTS: %d attached | CoM: (%.2f, %.2f) m" % [
+		attach_line += "\nMOUNTS: %d attached | CoM: (%.2f, %.2f) m" % [
 			attached_parts.size(), _center_of_mass_m.x, _center_of_mass_m.y
 		]
+		if get_total_ammo_max() > 0:
+			attach_line += " | AMMO: %d / %d" % [get_total_ammo_remaining(), get_total_ammo_max()]
 	var warning_line := ""
 	if not _size_warnings.is_empty():
 		warning_line = "\n[!] SIZE MISMATCH: %s" % ", ".join(_size_warnings)

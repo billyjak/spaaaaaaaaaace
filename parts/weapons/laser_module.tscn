@@ -1,0 +1,37 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="res://ship_module.gd" id="1_mod"]
+
+[node name="LaserModule" type="Node2D"]
+script = ExtResource("1_mod")
+role = 4
+mass_weight = 0.12
+shear_g_limit = 14.0
+axial_strength_multiplier = 1.5
+max_temp_c = 380.0
+specific_heat_kj_per_kg_c = 0.52
+hms_tap_fraction = 0.75
+
+[node name="Shape" type="Polygon2D" parent="."]
+z_index = 2
+color = Color(0.32, 0.38, 0.48, 1)
+polygon = PackedVector2Array(-3.0, -4.5, 3.0, -4.5, 3.2, 4.0, -3.2, 4.0)
+
+[node name="RadiatorStripe" type="Polygon2D" parent="Shape"]
+z_index = 1
+color = Color(0.95, 0.34, 0.20, 0.9)
+polygon = PackedVector2Array(-2.2, -1.5, 2.2, -1.5, 2.2, 2.5, -2.2, 2.5)
+
+[node name="BarrelPivot" type="Node2D" parent="."]
+z_index = 3
+
+[node name="Emitter" type="Polygon2D" parent="BarrelPivot"]
+color = Color(0.84, 0.88, 0.95, 1)
+polygon = PackedVector2Array(-1.5, -9.5, 1.5, -9.5, 2.0, -2.5, -2.0, -2.5)
+
+[node name="Lens" type="Polygon2D" parent="BarrelPivot"]
+color = Color(1.0, 0.36, 0.22, 1)
+polygon = PackedVector2Array(-1.1, -10.2, 1.1, -10.2, 1.1, -9.0, -1.1, -9.0)
+
+[node name="MuzzlePoint" type="Marker2D" parent="BarrelPivot"]
+position = Vector2(0, -10.5)

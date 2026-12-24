@@ -1,0 +1,30 @@
+[gd_resource type="Resource" script_class="WeaponPart" load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://parts/weapon_part.gd" id="1_script"]
+[ext_resource type="PackedScene" path="res://parts/weapons/autocannon_module.tscn" id="2_vis"]
+
+[resource]
+script = ExtResource("1_script")
+part_name = "12.7mm Autocannon (Turret)"
+size_class = 3
+tech_tier = 2
+mass_kg = 23.0
+description = "360° powered turret 12.7mm autocannon aimed with Right Stick (+5 kg gimbal ring; 500-rd belt = 32.5 kg ammo, 900 m/s, full tracers)."
+visual_scene = ExtResource("2_vis")
+weapon_kind = 0
+mount_style = 1
+firing_arc_deg = 360.0
+turret_turn_rate_rad_s = 16.0
+shear_g_limit = 15.0
+max_temp_c = 420.0
+hms_tap_fraction = 0.5
+fire_rate_rpm = 480.0
+muzzle_velocity_m_s = 900.0
+bullet_mass_kg = 0.045
+cartridge_mass_kg = 0.065
+recoil_gas_multiplier = 1.25
+max_ammo = 500
+tracer_interval = 1
+module_damage_per_hit = 22.0
+spread_deg = 0.75
+tracer_color = Color(1, 0.86, 0.34, 1)

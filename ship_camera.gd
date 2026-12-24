@@ -64,6 +64,11 @@ var _swoop_from_zoom: float = 1.0
 func _ready() -> void:
 	ignore_rotation = true
 	_ship = get_parent() as RigidBody2D
+	var gs := get_node_or_null("/root/GameState")
+	if gs != null and "test_range_mode" in gs and bool(gs.test_range_mode):
+		enable_course_framing = false
+		enable_course_zoom = false
+		default_zoom = 1.0
 	_bind_track()
 	zoom = Vector2(default_zoom, default_zoom)
 	offset = Vector2.ZERO

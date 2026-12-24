@@ -1,0 +1,15 @@
+[gd_resource type="Resource" script_class="BallastPart" load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://parts/ballast_part.gd" id="1_script"]
+[ext_resource type="PackedScene" path="res://parts/aux/ballast_module.tscn" id="2_vis"]
+
+[resource]
+script = ExtResource("1_script")
+part_name = "50 kg Counter-Ballast"
+size_class = 3
+tech_tier = 1
+mass_kg = 50.0
+description = "Heavy tungsten slug pack sized to counterbalance a loaded 12.7mm autocannon on the opposite hardpoint."
+visual_scene = ExtResource("2_vis")
+shear_g_limit = 22.0
+max_temp_c = 650.0

@@ -1,0 +1,20 @@
+[gd_resource type="Resource" script_class="TargetingComputerPart" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://parts/targeting_computer_part.gd" id="1_script"]
+
+[resource]
+script = ExtResource("1_script")
+part_name = "Tactical Core Mk.IV"
+size_class = 3
+tech_tier = 4
+mass_kg = 6.0
+description = "Apex tactical fire-control (~100% accuracy + smart module sniping). Kinetic targets Transmitter > Engine > Tank; Lasers target Transmitter > Tank and avoid the high-heat Main Engine."
+lock_range_m = 245.0
+wander_radius_m = 0.0
+wander_freq_hz = 2.2
+lead_accuracy = 1.0
+slew_multiplier = 1.70
+auto_fire_cone_deg = 1.4
+smart_submodule_targeting = true
+accuracy_label = "~100% + Smart"
+reticle_color = Color(1.0, 0.34, 0.72, 0.98)

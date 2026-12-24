@@ -44,6 +44,7 @@ var _footer_label: Label = null
 # Mode buttons
 var _btn_quick_race: Button = null
 var _btn_custom_garage: Button = null
+var _btn_test_range: Button = null
 var _btn_control_style: Button = null
 var _control_style_desc_label: Label = null
 var _btn_telemetry_toggle: Button = null
@@ -83,8 +84,11 @@ var _focused_tier_num: int = 1
 # Custom Garage (Build-a-Drone) widgets
 var _garage_header_label: Label = null
 var _garage_challenge_banner: Label = null
-var _garage_slot_buttons: Array[Button] = [] # 0=Hull, 1=Thruster, 2=RCS, 3=Coolant
+var _garage_slot_buttons: Array[Button] = [] # 0=Hull, 1=Thruster, 2=RCS, 3=Coolant, 4=Targeting, 5=Auto-Fire, 6..11=Hardpoints
+var _garage_hardpoint_rows: Array[Control] = []
+var _garage_facing_buttons: Array[Button] = []
 var _garage_launch_btn: Button = null
+var _garage_test_range_btn: Button = null
 var _garage_badge: Dictionary = {}
 var _garage_bars: Dictionary = {}
 var _garage_note_label: Label = null
@@ -268,7 +272,10 @@ func _unhandled_input(event: InputEvent) -> void:
 	if _current_screen == Screen.GARAGE:
 		if InputMap.has_action("pause") and event.is_action_pressed("pause"):
 			get_viewport().set_input_as_handled()
-			_launch_custom_garage_race()
+			if GameState.test_range_mode:
+				_launch_weapons_test_range()
+			else:
+				_launch_custom_garage_race()
 			return
 
 
@@ -302,7 +309,10 @@ func _go_back() -> void:
 			GameState.clear_challenge()
 			_show_screen(Screen.MODE)
 		Screen.WEIGHT:
-			if (
+			if GameState.test_range_mode:
+				GameState.test_range_mode = false
+				_show_screen(Screen.MODE)
+			elif (
 				GameState.challenge_mode == GameState.ChallengeMode.RACE_GHOST
 				or GameState.challenge_mode == GameState.ChallengeMode.RACE_TIME
 			):
@@ -323,7 +333,11 @@ func _refresh_challenge_banners() -> void:
 		or GameState.challenge_mode == GameState.ChallengeMode.RACE_TIME
 	)
 	var col := Color(0.38, 0.94, 1.0, 1.0) if GameState.challenge_mode == GameState.ChallengeMode.RACE_GHOST else Color(1.0, 0.84, 0.32, 1.0)
-	if not show_banner and GameState.spectate_ai_mode:
+	if not show_banner and GameState.test_range_mode:
+		show_banner = true
+		txt = "WEAPONS TEST RANGE: Open Deep Space — Spawn & Shoot Stationary Target Drones"
+		col = Color(1.0, 0.62, 0.28, 1.0)
+	elif not show_banner and GameState.spectate_ai_mode:
 		show_banner = true
 		txt = "SPECTATE AI RACE: Watching %d AI Drones Race This Build  (LB/RB to Switch Camera)" % GameState.get_effective_ai_rival_count()
 		col = Color(1.0, 0.78, 0.30, 1.0)
@@ -525,6 +539,7 @@ func _refresh_tier_details(tier_num: int, instant: bool = false) -> void:
 
 func _on_tier_selected(tier_num: int) -> void:
 	GameState.set_standard_loadout(GameState.selected_weight_class, tier_num)
+	GameState.test_range_mode = false
 	GameState.watch_ghost_mode = false
 	GameState.launched_from_menu = true
 	GameState.skip_title_screen = true
@@ -532,7 +547,7 @@ func _on_tier_selected(tier_num: int) -> void:
 
 
 # ---------------------------------------------------------------------------
-# Custom Garage (Build-a-Drone) Logic
+# Custom Garage (Build-a-Drone) Logic — Core Parts + Per-Hull Hardpoints
 # ---------------------------------------------------------------------------
 func _step_garage_slot(slot_idx: int, delta_dir: int) -> void:
 	match slot_idx:
@@ -544,7 +559,59 @@ func _step_garage_slot(slot_idx: int, delta_dir: int) -> void:
 			GameState.selected_rcs_tier = ((GameState.selected_rcs_tier - 1 + delta_dir + 4) % 4) + 1
 		3: # Coolant / HMS (0=None .. 4)
 			GameState.selected_hms_tier = (GameState.selected_hms_tier + delta_dir + 5) % 5
+		4: # Targeting Computer (0=None .. 4)
+			GameState.selected_targeting_tier = (GameState.selected_targeting_tier + delta_dir + 5) % 5
+		5: # Targeting Auto-Fire Toggle
+			GameState.toggle_targeting_auto_fire()
+		_:
+			var hp_idx := slot_idx - 6
+			var sockets: Array = GameState.get_hardpoint_sockets_for_size(GameState.selected_weight_class)
+			if hp_idx >= 0 and hp_idx < sockets.size():
+				var s_name := str((sockets[hp_idx] as Dictionary)["socket"])
+				GameState.step_garage_hardpoint_option(s_name, delta_dir, GameState.selected_weight_class)
 	_refresh_garage_ui(false)
+
+
+func _cycle_garage_hardpoint_facing(hp_idx: int) -> void:
+	var sockets: Array = GameState.get_hardpoint_sockets_for_size(GameState.selected_weight_class)
+	if hp_idx >= 0 and hp_idx < sockets.size():
+		var s_name := str((sockets[hp_idx] as Dictionary)["socket"])
+		GameState.cycle_garage_hardpoint_facing(s_name, 1, GameState.selected_weight_class)
+		_refresh_garage_ui(false)
+
+
+func _wire_garage_focus_neighbors(active_hp_count: int) -> void:
+	var active_slots: Array[Button] = []
+	for i in range(6):
+		if i < _garage_slot_buttons.size():
+			active_slots.append(_garage_slot_buttons[i])
+	for h in range(active_hp_count):
+		var idx := 6 + h
+		if idx < _garage_slot_buttons.size():
+			active_slots.append(_garage_slot_buttons[idx])
+
+	var primary_btn: Button = _garage_test_range_btn if (GameState.test_range_mode and _garage_test_range_btn != null) else _garage_launch_btn
+	for i in range(active_slots.size()):
+		var b := active_slots[i]
+		b.focus_neighbor_top = active_slots[i - 1].get_path() if i > 0 else primary_btn.get_path()
+		b.focus_neighbor_bottom = active_slots[i + 1].get_path() if i < active_slots.size() - 1 else primary_btn.get_path()
+		b.focus_neighbor_left = b.get_path()
+		b.focus_neighbor_right = b.get_path()
+
+	var last_slot := active_slots[active_slots.size() - 1] if not active_slots.is_empty() else null
+	var first_slot := active_slots[0] if not active_slots.is_empty() else null
+	if _garage_launch_btn != null and last_slot != null and first_slot != null:
+		_garage_launch_btn.focus_neighbor_top = last_slot.get_path()
+		_garage_launch_btn.focus_neighbor_bottom = first_slot.get_path()
+		if _garage_test_range_btn != null:
+			_garage_launch_btn.focus_neighbor_right = _garage_test_range_btn.get_path()
+			_garage_launch_btn.focus_neighbor_left = _garage_test_range_btn.get_path()
+	if _garage_test_range_btn != null and last_slot != null and first_slot != null:
+		_garage_test_range_btn.focus_neighbor_top = last_slot.get_path()
+		_garage_test_range_btn.focus_neighbor_bottom = first_slot.get_path()
+		if _garage_launch_btn != null:
+			_garage_test_range_btn.focus_neighbor_left = _garage_launch_btn.get_path()
+			_garage_test_range_btn.focus_neighbor_right = _garage_launch_btn.get_path()
 
 
 func _refresh_garage_ui(instant: bool = false) -> void:
@@ -553,11 +620,18 @@ func _refresh_garage_ui(instant: bool = false) -> void:
 	var et := clampi(GameState.selected_engine_tier, 1, 4)
 	var rt := clampi(GameState.selected_rcs_tier, 1, 4)
 	var ct := clampi(GameState.selected_hms_tier, 0, 4)
+	var tt := clampi(GameState.selected_targeting_tier, 0, 4)
+
+	GameState.sync_attached_parts_from_garage(s)
+	var sockets: Array = GameState.get_hardpoint_sockets_for_size(s)
 
 	var track_info: Dictionary = GameState.get_active_track_info()
-	_garage_header_label.text = "%s   •   %s" % [str(track_info["name"]), GameState.SIZE_DISPLAY_NAMES[s]]
+	if GameState.test_range_mode:
+		_garage_header_label.text = "WEAPONS TEST RANGE   •   %s (%d Hardpoints)" % [GameState.SIZE_DISPLAY_NAMES[s], sockets.size()]
+	else:
+		_garage_header_label.text = "%s   •   %s (%d Hardpoints)" % [str(track_info["name"]), GameState.SIZE_DISPLAY_NAMES[s], sockets.size()]
 
-	var stats: Dictionary = GameState.compute_custom_ship_stats(s, ht, et, rt, ct)
+	var stats: Dictionary = GameState.compute_custom_ship_stats(s, ht, et, rt, ct, GameState.selected_attached_parts, tt)
 	if stats.is_empty():
 		return
 
@@ -569,27 +643,106 @@ func _refresh_garage_ui(instant: bool = false) -> void:
 	else:
 		_garage_slot_buttons[3].text = "COOLANT       [T%d] %s" % [ct, str(stats["hms_name"])]
 
+	if tt == 0:
+		_garage_slot_buttons[4].text = "TARGETING     None (Manual R-Stick)"
+	else:
+		var tc_part := GameState.get_targeting_part(tt)
+		var tc_lbl := "%s (%s, %.0fkg)" % [
+			tc_part.part_name,
+			str(tc_part.get("accuracy_label")),
+			tc_part.mass_kg
+		] if tc_part != null else ("Tier %d" % tt)
+		_garage_slot_buttons[4].text = "TARGETING     [T%d] %s" % [tt, tc_lbl]
+
+	var af_on := bool(GameState.targeting_auto_fire)
+	_garage_slot_buttons[5].text = "AUTO-FIRE     %s" % ("ON (Fires on Lock)" if af_on else "OFF (Hold LT to Fire)")
+
+	for h in range(_garage_hardpoint_rows.size()):
+		var row_ctrl := _garage_hardpoint_rows[h]
+		if h < sockets.size():
+			row_ctrl.visible = true
+			var s_dict := sockets[h] as Dictionary
+			var s_name := str(s_dict["socket"])
+			var s_lbl := str(s_dict["label"])
+			var opt_idx: int = GameState.get_garage_hardpoint_option(s_name)
+			var opt_lbl: String = str(GameState.GARAGE_HARDPOINT_OPTIONS[opt_idx]["label"])
+			var is_fixed := GameState.is_garage_option_fixed_weapon(opt_idx)
+			var f_lbl := GameState.FIXED_MOUNT_FACING_LABELS[GameState.get_garage_hardpoint_facing(s_name)]
+			if is_fixed:
+				_garage_slot_buttons[6 + h].text = "%-11s [%s] %s" % [s_lbl, f_lbl, opt_lbl]
+			else:
+				_garage_slot_buttons[6 + h].text = "%-11s %s" % [s_lbl, opt_lbl]
+			if h < _garage_facing_buttons.size():
+				_garage_facing_buttons[h].visible = is_fixed
+				_garage_facing_buttons[h].text = f_lbl
+		else:
+			row_ctrl.visible = false
+
+	_wire_garage_focus_neighbors(sockets.size())
+
+	if _garage_launch_btn != null:
+		_garage_launch_btn.visible = not GameState.test_range_mode
+	if _garage_test_range_btn != null:
+		_garage_test_range_btn.text = "ENTER TEST RANGE" if GameState.test_range_mode else "TEST RANGE"
+
 	_apply_league_badge(_garage_badge, stats)
 	_apply_stat_bars(_garage_bars, stats, instant)
 
+	var com_x: float = GameState.get_garage_com_offset_x_m(s)
 	if ct == 0:
-		_garage_note_label.text = "Uncooled build: lighter chassis — Main Engine melts in %.1f s of Overburn." % float(stats["engine_melt_time_s"])
+		_garage_note_label.text = "Uncooled build: Main Engine melts in %.1f s of Overburn (and Lasers overheat fast!)." % float(stats["engine_melt_time_s"])
 		_garage_note_label.add_theme_color_override("font_color", Color(1.0, 0.58, 0.24, 0.95))
+	elif absf(com_x) > 0.015:
+		var heavy_side := "PORT" if com_x < 0.0 else "STARBOARD"
+		var counter_side := "STARBOARD" if com_x < 0.0 else "PORT"
+		_garage_note_label.text = "Asymmetric Load (CoM %.2f m %s) — burn will pull off-axis! Add Counter-Ballast on %s." % [absf(com_x), heavy_side, counter_side]
+		_garage_note_label.add_theme_color_override("font_color", Color(1.0, 0.78, 0.28, 0.96))
+	elif not GameState.selected_attached_parts.is_empty():
+		var tc_hint := ("FCS T%d auto-aims turrets (Press A on Fixed guns to rotate FWD/REAR/PORT/STBD)." % tt) if tt > 0 else "LT/Space fires, R-Stick aims turrets (Press A on Fixed guns to rotate facing)."
+		_garage_note_label.text = "Hardpoints balanced — %s" % tc_hint
+		_garage_note_label.add_theme_color_override("font_color", Color(0.42, 1.0, 0.70, 0.92))
 	else:
-		_garage_note_label.text = "D-Pad Left/Right swaps part tiers — X toggles Hard Stats."
+		_garage_note_label.text = "D-Pad Left/Right swaps parts, Targeting FCS & weapons — Press A on Fixed guns to rotate facing."
 		_garage_note_label.add_theme_color_override("font_color", Color(0.70, 0.86, 0.98, 0.85))
 
 
 func _on_garage_slot_activated(slot_idx: int) -> void:
-	# Option A: pressing A advances cleanly down to the next slot (and onto LAUNCH RACE)
-	if slot_idx < 3 and slot_idx + 1 < _garage_slot_buttons.size():
+	if slot_idx == 5:
+		GameState.toggle_targeting_auto_fire()
+		_refresh_garage_ui(false)
+		return
+	if slot_idx >= 6:
+		var hp_idx := slot_idx - 6
+		var sockets_fix: Array = GameState.get_hardpoint_sockets_for_size(GameState.selected_weight_class)
+		if hp_idx >= 0 and hp_idx < sockets_fix.size():
+			var s_name := str((sockets_fix[hp_idx] as Dictionary)["socket"])
+			if GameState.is_garage_option_fixed_weapon(GameState.get_garage_hardpoint_option(s_name)):
+				_cycle_garage_hardpoint_facing(hp_idx)
+				return
+	var sockets: Array = GameState.get_hardpoint_sockets_for_size(GameState.selected_weight_class)
+	var last_idx := 5 + sockets.size()
+	if slot_idx < last_idx and slot_idx + 1 < _garage_slot_buttons.size():
 		_garage_slot_buttons[slot_idx + 1].grab_focus()
+	elif GameState.test_range_mode and _garage_test_range_btn != null:
+		_garage_test_range_btn.grab_focus()
 	elif _garage_launch_btn != null:
 		_garage_launch_btn.grab_focus()
 
 
 func _launch_custom_garage_race() -> void:
+	GameState.sync_attached_parts_from_garage(GameState.selected_weight_class)
+	GameState.test_range_mode = false
 	GameState.watch_ghost_mode = false
+	GameState.launched_from_menu = true
+	GameState.skip_title_screen = true
+	get_tree().change_scene_to_file("res://level.tscn")
+
+
+func _launch_weapons_test_range() -> void:
+	GameState.sync_attached_parts_from_garage(GameState.selected_weight_class)
+	GameState.test_range_mode = true
+	GameState.watch_ghost_mode = false
+	GameState.clear_challenge()
 	GameState.launched_from_menu = true
 	GameState.skip_title_screen = true
 	get_tree().change_scene_to_file("res://level.tscn")
@@ -1184,36 +1337,48 @@ func _build_ui() -> void:
 	_mode_box.set_anchors_preset(Control.PRESET_CENTER)
 	_mode_box.offset_left = -270.0
 	_mode_box.offset_right = 270.0
-	_mode_box.offset_top = -355.0
-	_mode_box.offset_bottom = 355.0
+	_mode_box.offset_top = -375.0
+	_mode_box.offset_bottom = 375.0
 	_mode_box.add_theme_stylebox_override("panel", _make_panel_style())
 	add_child(_mode_box)
 
 	var mode_v := VBoxContainer.new()
 	mode_v.alignment = BoxContainer.ALIGNMENT_CENTER
-	mode_v.add_theme_constant_override("separation", 10)
+	mode_v.add_theme_constant_override("separation", 8)
 	_mode_box.add_child(mode_v)
 
 	var mode_title := Label.new()
 	mode_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	mode_title.add_theme_font_size_override("font_size", 32)
+	mode_title.add_theme_font_size_override("font_size", 30)
 	mode_title.add_theme_color_override("font_color", Color(0.86, 0.96, 1.0, 1.0))
 	mode_title.text = "SELECT MODE"
 	mode_v.add_child(mode_title)
 
-	_btn_quick_race = _make_menu_button("Quick Race (Standard Drones)", Vector2(410.0, 54.0))
+	_btn_quick_race = _make_menu_button("Quick Race (Standard Drones)", Vector2(410.0, 48.0))
 	_btn_quick_race.pressed.connect(func() -> void:
 		GameState.custom_build_mode = false
+		GameState.test_range_mode = false
 		_show_screen(Screen.TRACK)
 	)
 	mode_v.add_child(_btn_quick_race)
 
-	_btn_custom_garage = _make_menu_button("Custom Garage (Build-a-Drone)", Vector2(410.0, 54.0))
+	_btn_custom_garage = _make_menu_button("Custom Garage (Build-a-Drone)", Vector2(410.0, 48.0))
 	_btn_custom_garage.pressed.connect(func() -> void:
 		GameState.custom_build_mode = true
+		GameState.test_range_mode = false
 		_show_screen(Screen.TRACK)
 	)
 	mode_v.add_child(_btn_custom_garage)
+
+	_btn_test_range = _make_menu_button("Weapons Test Range (Free Roam)", Vector2(410.0, 46.0))
+	_btn_test_range.add_theme_color_override("font_color", Color(1.0, 0.72, 0.34, 1.0))
+	_btn_test_range.pressed.connect(func() -> void:
+		GameState.custom_build_mode = true
+		GameState.test_range_mode = true
+		GameState.clear_challenge()
+		_show_screen(Screen.WEIGHT)
+	)
+	mode_v.add_child(_btn_test_range)
 
 	_btn_control_style = _make_menu_button("Control Style: Point", Vector2(410.0, 48.0))
 	_btn_control_style.pressed.connect(func() -> void:
@@ -1483,26 +1648,26 @@ func _build_ui() -> void:
 	# --- 6. CUSTOM GARAGE (BUILD-A-DRONE SCREEN) ---
 	_garage_box = PanelContainer.new()
 	_garage_box.set_anchors_preset(Control.PRESET_CENTER)
-	_garage_box.offset_left = -510.0
-	_garage_box.offset_right = 510.0
-	_garage_box.offset_top = -280.0
-	_garage_box.offset_bottom = 280.0
+	_garage_box.offset_left = -560.0
+	_garage_box.offset_right = 560.0
+	_garage_box.offset_top = -388.0
+	_garage_box.offset_bottom = 388.0
 	_garage_box.add_theme_stylebox_override("panel", _make_panel_style(Color(0.32, 0.84, 1.0, 0.65)))
 	add_child(_garage_box)
 
 	var g_outer := VBoxContainer.new()
-	g_outer.add_theme_constant_override("separation", 12)
+	g_outer.add_theme_constant_override("separation", 8)
 	_garage_box.add_child(g_outer)
 
 	var g_hdr := Label.new()
 	g_hdr.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	g_hdr.add_theme_font_size_override("font_size", 30)
+	g_hdr.add_theme_font_size_override("font_size", 26)
 	g_hdr.text = "CUSTOM GARAGE — BUILD-A-DRONE"
 	g_outer.add_child(g_hdr)
 
 	_garage_header_label = Label.new()
 	_garage_header_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	_garage_header_label.add_theme_font_size_override("font_size", 16)
+	_garage_header_label.add_theme_font_size_override("font_size", 15)
 	_garage_header_label.add_theme_color_override("font_color", Color(0.55, 0.85, 1.0, 0.95))
 	g_outer.add_child(_garage_header_label)
 
@@ -1510,61 +1675,88 @@ func _build_ui() -> void:
 
 	var g_cols := HBoxContainer.new()
 	g_cols.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	g_cols.add_theme_constant_override("separation", 24)
+	g_cols.add_theme_constant_override("separation", 22)
 	g_outer.add_child(g_cols)
 
 	var g_left := VBoxContainer.new()
-	g_left.custom_minimum_size = Vector2(450.0, 0.0)
+	g_left.custom_minimum_size = Vector2(545.0, 0.0)
 	g_left.alignment = BoxContainer.ALIGNMENT_CENTER
-	g_left.add_theme_constant_override("separation", 10)
+	g_left.add_theme_constant_override("separation", 4)
 	g_cols.add_child(g_left)
 
 	_garage_slot_buttons.clear()
-	for slot_idx in range(4):
-		var row := HBoxContainer.new()
-		row.add_theme_constant_override("separation", 6)
-		g_left.add_child(row)
+	_garage_hardpoint_rows.clear()
+	_garage_facing_buttons.clear()
+	for slot_idx in range(12): # 0..3 Core Parts, 4=Targeting FCS, 5=Auto-Fire, 6..11 Hardpoints (up to 6 on Large)
+		if slot_idx == 6:
+			var hp_hdr := Label.new()
+			hp_hdr.text = "HARDPOINT MOUNTS (WEAPONS, 4-WAY FIXED FACING & BALLAST)"
+			hp_hdr.add_theme_font_size_override("font_size", 11)
+			hp_hdr.add_theme_color_override("font_color", Color(1.0, 0.78, 0.36, 0.92))
+			g_left.add_child(hp_hdr)
 
+		var row := HBoxContainer.new()
+		row.add_theme_constant_override("separation", 4)
+		g_left.add_child(row)
+		if slot_idx >= 6:
+			_garage_hardpoint_rows.append(row)
+
+		var row_h := 33.0 if slot_idx >= 6 else 35.0
 		var prev_btn := Button.new()
 		prev_btn.text = "◀"
-		prev_btn.custom_minimum_size = Vector2(38.0, 50.0)
+		prev_btn.custom_minimum_size = Vector2(30.0, row_h)
 		prev_btn.focus_mode = Control.FOCUS_NONE
-		prev_btn.add_theme_font_size_override("font_size", 16)
+		prev_btn.add_theme_font_size_override("font_size", 13)
 		prev_btn.pressed.connect(_step_garage_slot.bind(slot_idx, -1))
 		row.add_child(prev_btn)
 
 		var slot_btn := Button.new()
-		slot_btn.custom_minimum_size = Vector2(340.0, 50.0)
+		slot_btn.custom_minimum_size = Vector2(390.0, row_h)
 		slot_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		slot_btn.alignment = HORIZONTAL_ALIGNMENT_LEFT
-		slot_btn.add_theme_font_size_override("font_size", 15)
+		slot_btn.add_theme_font_size_override("font_size", 12 if slot_idx >= 6 else 13)
 		slot_btn.pressed.connect(_on_garage_slot_activated.bind(slot_idx))
 		row.add_child(slot_btn)
 		_garage_slot_buttons.append(slot_btn)
 
+		if slot_idx >= 6:
+			var face_btn := Button.new()
+			face_btn.text = "FWD"
+			face_btn.tooltip_text = "Cycle fixed mount facing (FWD / REAR / PORT / STBD)"
+			face_btn.custom_minimum_size = Vector2(54.0, row_h)
+			face_btn.focus_mode = Control.FOCUS_NONE
+			face_btn.visible = false
+			face_btn.add_theme_font_size_override("font_size", 11)
+			face_btn.add_theme_color_override("font_color", Color(1.0, 0.86, 0.42, 1.0))
+			face_btn.pressed.connect(_cycle_garage_hardpoint_facing.bind(slot_idx - 6))
+			row.add_child(face_btn)
+			_garage_facing_buttons.append(face_btn)
+
 		var next_btn := Button.new()
 		next_btn.text = "▶"
-		next_btn.custom_minimum_size = Vector2(38.0, 50.0)
+		next_btn.custom_minimum_size = Vector2(30.0, row_h)
 		next_btn.focus_mode = Control.FOCUS_NONE
-		next_btn.add_theme_font_size_override("font_size", 16)
+		next_btn.add_theme_font_size_override("font_size", 13)
 		next_btn.pressed.connect(_step_garage_slot.bind(slot_idx, 1))
 		row.add_child(next_btn)
 
-	_garage_launch_btn = _make_menu_button("LAUNCH RACE", Vector2(442.0, 54.0))
+	var launch_row := HBoxContainer.new()
+	launch_row.add_theme_constant_override("separation", 10)
+	g_left.add_child(launch_row)
+
+	_garage_launch_btn = _make_menu_button("LAUNCH RACE", Vector2(245.0, 46.0))
+	_garage_launch_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_garage_launch_btn.add_theme_color_override("font_color", Color(0.40, 1.0, 0.72, 1.0))
 	_garage_launch_btn.pressed.connect(_launch_custom_garage_race)
-	g_left.add_child(_garage_launch_btn)
+	launch_row.add_child(_garage_launch_btn)
 
-	# Wire explicit vertical focus chain and lock left/right on part rows so D-pad Left/Right
-	# always cycles part tiers cleanly instead of shifting GUI focus sideways.
-	for i in range(4):
-		var b := _garage_slot_buttons[i]
-		b.focus_neighbor_top = _garage_slot_buttons[i - 1].get_path() if i > 0 else _garage_launch_btn.get_path()
-		b.focus_neighbor_bottom = _garage_slot_buttons[i + 1].get_path() if i < 3 else _garage_launch_btn.get_path()
-		b.focus_neighbor_left = b.get_path()
-		b.focus_neighbor_right = b.get_path()
-	_garage_launch_btn.focus_neighbor_top = _garage_slot_buttons[3].get_path()
-	_garage_launch_btn.focus_neighbor_bottom = _garage_slot_buttons[0].get_path()
+	_garage_test_range_btn = _make_menu_button("TEST RANGE", Vector2(245.0, 46.0))
+	_garage_test_range_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_garage_test_range_btn.add_theme_color_override("font_color", Color(1.0, 0.72, 0.34, 1.0))
+	_garage_test_range_btn.pressed.connect(_launch_weapons_test_range)
+	launch_row.add_child(_garage_test_range_btn)
+
+	_wire_garage_focus_neighbors(2)
 
 	var g_right := VBoxContainer.new()
 	g_right.size_flags_horizontal = Control.SIZE_EXPAND_FILL

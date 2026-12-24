@@ -149,9 +149,14 @@ var selected_hull_tier: int = 1    # 1..4
 var selected_engine_tier: int = 1  # 1..4
 var selected_rcs_tier: int = 1     # 1..4
 var selected_hms_tier: int = 1     # 0 = None (Uncooled), 1..4 = HMS Tier
+var selected_targeting_tier: int = 0 # 0 = None (Manual R-Stick), 1..4 = Targeting Computer Tier
+var targeting_auto_fire: bool = false
 ## Unlimited socketed or internal attached parts for the active player loadout.
-## Each entry: { "part": ShipPart, "socket": String, "local_offset_m": Vector2 }
+## Each entry: { "part": ShipPart, "socket": String, "local_offset_m": Vector2, "mount_dir_deg": float }
 var selected_attached_parts: Array[Dictionary] = []
+var selected_hardpoint_options: Dictionary = {} # socket_name -> index in GARAGE_HARDPOINT_OPTIONS
+var selected_hardpoint_facings: Dictionary = {} # socket_name -> 0:FWD, 1:REAR, 2:PORT, 3:STBD
+var test_range_mode: bool = false
 var launched_from_menu: bool = false
 var skip_title_screen: bool = false
 var show_telemetry: bool = false
@@ -164,6 +169,41 @@ var control_style: int = ControlStyle.POINT
 const AI_RIVAL_COUNT_OPTIONS: PackedInt32Array = [0, 1, 3, 5]
 const BACKUP_STOCK_OPTIONS: PackedInt32Array = [0, 1, 2, 3]
 const RACE_POINTS_TABLE: PackedInt32Array = [10, 6, 4, 3, 2, 1]
+
+const FIXED_MOUNT_FACING_LABELS: PackedStringArray = ["FWD", "REAR", "PORT", "STBD"]
+const FIXED_MOUNT_FACING_DEGS: PackedFloat32Array = [0.0, 180.0, -90.0, 90.0]
+
+const GARAGE_HARDPOINT_OPTIONS: Array[Dictionary] = [
+	{"label": "Empty", "path": "", "fixed": false},
+	{"label": "12.7mm Autocannon [Fixed 50.5kg]", "path": "res://parts/weapons/autocannon_fixed.tres", "fixed": true},
+	{"label": "12.7mm Autocannon [Turret 55.5kg]", "path": "res://parts/weapons/autocannon_turret.tres", "fixed": false},
+	{"label": "85kW Thermal Laser [Fixed 24kg]", "path": "res://parts/weapons/laser_fixed.tres", "fixed": true},
+	{"label": "85kW Thermal Laser [Turret 29kg]", "path": "res://parts/weapons/laser_turret.tres", "fixed": false},
+	{"label": "Counter-Ballast [15kg]", "path": "res://parts/aux/ballast_15kg.tres", "fixed": false},
+	{"label": "Counter-Ballast [30kg]", "path": "res://parts/aux/ballast_30kg.tres", "fixed": false},
+	{"label": "Counter-Ballast [50kg]", "path": "res://parts/aux/ballast_50kg.tres", "fixed": false},
+]
+
+const HARDPOINT_SOCKETS_BY_SIZE: Array = [
+	[
+		{"socket": "HardpointPort", "label": "PORT MOUNT", "offset_m": Vector2(-0.531, -0.094)},
+		{"socket": "HardpointStarboard", "label": "STBD MOUNT", "offset_m": Vector2(0.531, -0.094)},
+	],
+	[
+		{"socket": "HardpointPortFore", "label": "PORT FORE", "offset_m": Vector2(-0.844, -0.281)},
+		{"socket": "HardpointStarboardFore", "label": "STBD FORE", "offset_m": Vector2(0.844, -0.281)},
+		{"socket": "HardpointPortAft", "label": "PORT AFT", "offset_m": Vector2(-0.844, 0.281)},
+		{"socket": "HardpointStarboardAft", "label": "STBD AFT", "offset_m": Vector2(0.844, 0.281)},
+	],
+	[
+		{"socket": "HardpointPortFore", "label": "PORT FORE", "offset_m": Vector2(-1.188, -0.469)},
+		{"socket": "HardpointStarboardFore", "label": "STBD FORE", "offset_m": Vector2(1.188, -0.469)},
+		{"socket": "HardpointPortMid", "label": "PORT MID", "offset_m": Vector2(-1.250, 0.0)},
+		{"socket": "HardpointStarboardMid", "label": "STBD MID", "offset_m": Vector2(1.250, 0.0)},
+		{"socket": "HardpointPortAft", "label": "PORT AFT", "offset_m": Vector2(-1.188, 0.469)},
+		{"socket": "HardpointStarboardAft", "label": "STBD AFT", "offset_m": Vector2(1.188, 0.469)},
+	],
+]
 
 # Ghost, Time Challenge & Replay state
 var challenge_mode: int = ChallengeMode.DEFAULT_PB
@@ -201,6 +241,49 @@ func _ensure_ui_gamepad_binds() -> void:
 	_add_joy_button_if_missing(&"ui_right", JOY_BUTTON_DPAD_RIGHT)
 	_add_joy_button_if_missing(&"ui_up", JOY_BUTTON_DPAD_UP)
 	_add_joy_button_if_missing(&"ui_down", JOY_BUTTON_DPAD_DOWN)
+	# Weapon controls: LT (axis 4) / Space to fire, Right Stick (axes 2/3) to aim turrets
+	_ensure_action_exists(&"fire_weapons", 0.2)
+	_add_joy_axis_if_missing(&"fire_weapons", JOY_AXIS_TRIGGER_LEFT, 1.0)
+	_add_key_if_missing(&"fire_weapons", KEY_SPACE)
+	# Use 0.0 per-axis deadzone on analog aim actions; PlayerShip / ShipBase apply a single
+	# true circular (radial) deadzone so aiming never snaps to the 4 cardinal axes.
+	_ensure_action_exists(&"aim_left", 0.0)
+	_add_joy_axis_if_missing(&"aim_left", JOY_AXIS_RIGHT_X, -1.0)
+	_ensure_action_exists(&"aim_right", 0.0)
+	_add_joy_axis_if_missing(&"aim_right", JOY_AXIS_RIGHT_X, 1.0)
+	_ensure_action_exists(&"aim_up", 0.0)
+	_add_joy_axis_if_missing(&"aim_up", JOY_AXIS_RIGHT_Y, -1.0)
+	_ensure_action_exists(&"aim_down", 0.0)
+	_add_joy_axis_if_missing(&"aim_down", JOY_AXIS_RIGHT_Y, 1.0)
+
+
+func _ensure_action_exists(action: StringName, deadzone: float = 0.2) -> void:
+	if not InputMap.has_action(action):
+		InputMap.add_action(action, deadzone)
+
+
+func _add_joy_axis_if_missing(action: StringName, axis_idx: JoyAxis, axis_val: float) -> void:
+	if not InputMap.has_action(action):
+		return
+	for ev in InputMap.action_get_events(action):
+		if ev is InputEventJoypadMotion and ev.axis == axis_idx and signf(ev.axis_value) == signf(axis_val):
+			return
+	var jm := InputEventJoypadMotion.new()
+	jm.axis = axis_idx
+	jm.axis_value = axis_val
+	InputMap.action_add_event(action, jm)
+
+
+func _add_key_if_missing(action: StringName, keycode: Key) -> void:
+	if not InputMap.has_action(action):
+		return
+	for ev in InputMap.action_get_events(action):
+		if ev is InputEventKey and (ev.keycode == keycode or ev.physical_keycode == keycode):
+			return
+	var ke := InputEventKey.new()
+	ke.keycode = keycode
+	ke.physical_keycode = keycode
+	InputMap.action_add_event(action, ke)
 
 
 func _add_joy_button_if_missing(action: StringName, btn_idx: JoyButton) -> void:
@@ -336,7 +419,106 @@ func set_standard_loadout(weight_class: int, tech_tier: int) -> void:
 	selected_engine_tier = t
 	selected_rcs_tier = t
 	selected_hms_tier = t
+	selected_targeting_tier = 0
 	selected_attached_parts.clear()
+	selected_hardpoint_options.clear()
+	selected_hardpoint_facings.clear()
+
+
+func get_targeting_part(tier: int) -> ShipPart:
+	if tier <= 0:
+		return null
+	var t := clampi(tier, 1, 4)
+	return _load_cached("res://parts/targeting/targeting_t%d.tres" % t) as ShipPart
+
+
+func toggle_targeting_auto_fire() -> bool:
+	targeting_auto_fire = not targeting_auto_fire
+	return targeting_auto_fire
+
+
+func is_garage_option_fixed_weapon(option_idx: int) -> bool:
+	var idx := clampi(option_idx, 0, GARAGE_HARDPOINT_OPTIONS.size() - 1)
+	return bool(GARAGE_HARDPOINT_OPTIONS[idx].get("fixed", false))
+
+
+func get_garage_hardpoint_facing(socket_name: String) -> int:
+	return clampi(int(selected_hardpoint_facings.get(socket_name, 0)), 0, FIXED_MOUNT_FACING_LABELS.size() - 1)
+
+
+func set_garage_hardpoint_facing(socket_name: String, facing_idx: int, size_idx: int = -1) -> int:
+	var clamped := posmod(facing_idx, FIXED_MOUNT_FACING_LABELS.size())
+	selected_hardpoint_facings[socket_name] = clamped
+	sync_attached_parts_from_garage(size_idx if size_idx >= 0 else selected_weight_class)
+	return clamped
+
+
+func cycle_garage_hardpoint_facing(socket_name: String, delta_dir: int = 1, size_idx: int = -1) -> int:
+	return set_garage_hardpoint_facing(socket_name, get_garage_hardpoint_facing(socket_name) + delta_dir, size_idx)
+
+
+func get_hardpoint_sockets_for_size(size_idx: int) -> Array:
+	return HARDPOINT_SOCKETS_BY_SIZE[clampi(size_idx, 0, 2)] as Array
+
+
+func get_garage_hardpoint_option(socket_name: String) -> int:
+	return clampi(int(selected_hardpoint_options.get(socket_name, 0)), 0, GARAGE_HARDPOINT_OPTIONS.size() - 1)
+
+
+func set_garage_hardpoint_option(socket_name: String, option_idx: int, size_idx: int = -1) -> int:
+	var clamped := posmod(option_idx, GARAGE_HARDPOINT_OPTIONS.size())
+	selected_hardpoint_options[socket_name] = clamped
+	sync_attached_parts_from_garage(size_idx if size_idx >= 0 else selected_weight_class)
+	return clamped
+
+
+func step_garage_hardpoint_option(socket_name: String, delta_dir: int, size_idx: int = -1) -> int:
+	var cur := get_garage_hardpoint_option(socket_name)
+	return set_garage_hardpoint_option(socket_name, cur + delta_dir, size_idx)
+
+
+func sync_attached_parts_from_garage(size_idx: int = -1) -> Array[Dictionary]:
+	var s := clampi(size_idx if size_idx >= 0 else selected_weight_class, 0, 2)
+	selected_attached_parts.clear()
+	var sockets := get_hardpoint_sockets_for_size(s)
+	for sock in sockets:
+		var s_dict := sock as Dictionary
+		var s_name := str(s_dict["socket"])
+		var opt_idx := get_garage_hardpoint_option(s_name)
+		if opt_idx <= 0:
+			continue
+		var path := str(GARAGE_HARDPOINT_OPTIONS[opt_idx]["path"])
+		if path.is_empty():
+			continue
+		var part := _load_cached(path) as ShipPart
+		if part != null:
+			var facing_deg := 0.0
+			if is_garage_option_fixed_weapon(opt_idx):
+				facing_deg = float(FIXED_MOUNT_FACING_DEGS[get_garage_hardpoint_facing(s_name)])
+			selected_attached_parts.append({
+				"part": part,
+				"socket": s_name,
+				"local_offset_m": s_dict["offset_m"] as Vector2,
+				"mount_dir_deg": facing_deg,
+			})
+	return selected_attached_parts
+
+
+func get_garage_com_offset_x_m(size_idx: int = -1) -> float:
+	var s := clampi(size_idx if size_idx >= 0 else selected_weight_class, 0, 2)
+	var stats := compute_custom_ship_stats(
+		s, selected_hull_tier, selected_engine_tier, selected_rcs_tier, selected_hms_tier, selected_attached_parts
+	)
+	var total_wet := maxf(float(stats.get("wet_mass_kg", 100.0)), 1.0)
+	var moment_x := 0.0
+	for item in selected_attached_parts:
+		var ap: ShipPart = item.get("part", null) as ShipPart
+		if ap == null:
+			continue
+		var m_kg: float = float(ap.get_loaded_mass_kg()) if ap.has_method("get_loaded_mass_kg") else maxf(ap.mass_kg, 0.0)
+		var off: Vector2 = item.get("local_offset_m", Vector2.ZERO) as Vector2
+		moment_x += m_kg * off.x
+	return moment_x / total_wet
 
 
 func get_track_option_count() -> int:
@@ -906,24 +1088,28 @@ func _compute_raw_metrics(
 	engine_tier: int,
 	rcs_tier: int,
 	hms_tier: int,
-	extra_attached_parts: Array = []
+	extra_attached_parts: Array = [],
+	targeting_tier: int = 0
 ) -> Dictionary:
 	var s := clampi(size_idx, 0, 2)
 	var ht := clampi(hull_tier, 1, 4)
 	var et := clampi(engine_tier, 1, 4)
 	var rt := clampi(rcs_tier, 1, 4)
 	var ct := clampi(hms_tier, 0, 4)
+	var tt := clampi(targeting_tier, 0, 4)
 
 	var hull := get_hull_part(s, ht)
 	var thruster := get_thruster_part(s, et)
 	var rcs := get_rcs_part(s, rt)
 	var hms := get_hms_part(s, ct)
+	var tc := get_targeting_part(tt)
 	var aux := _load_cached("res://parts/aux/aux_avionics_basic.tres") as ShipPart
 
 	if hull == null or thruster == null or rcs == null:
 		return {}
 
 	var hms_mass := hms.mass_kg if hms != null else 0.0
+	var tc_mass := tc.mass_kg if tc != null else 0.0
 	var aux_mass := aux.mass_kg if aux != null else 0.0
 	var extra_mass := 0.0
 	var extra_inertia := 0.0
@@ -939,11 +1125,11 @@ func _compute_raw_metrics(
 			if off_v is Vector2 and (off_v as Vector2).length_squared() > 0.0001:
 				offset_r = (off_v as Vector2).length()
 		if ap != null:
-			var m_kg := maxf(ap.mass_kg, 0.0)
+			var m_kg: float = float(ap.get_loaded_mass_kg()) if ap.has_method("get_loaded_mass_kg") else maxf(ap.mass_kg, 0.0)
 			extra_mass += m_kg
 			extra_inertia += m_kg * offset_r * offset_r
 
-	var dry_mass := hull.mass_kg + thruster.mass_kg + rcs.mass_kg + hms_mass + aux_mass + extra_mass
+	var dry_mass := hull.mass_kg + thruster.mass_kg + rcs.mass_kg + hms_mass + tc_mass + aux_mass + extra_mass
 	var fuel_cap := hull.fuel_capacity_kg
 	var wet_mass := dry_mass + fuel_cap
 
@@ -1096,10 +1282,11 @@ func compute_custom_ship_stats(
 	engine_tier: int,
 	rcs_tier: int,
 	hms_tier: int,
-	extra_attached_parts: Array = []
+	extra_attached_parts: Array = [],
+	targeting_tier: int = 0
 ) -> Dictionary:
 	_ensure_global_bounds()
-	var m := _compute_raw_metrics(weight_class, hull_tier, engine_tier, rcs_tier, hms_tier, extra_attached_parts)
+	var m := _compute_raw_metrics(weight_class, hull_tier, engine_tier, rcs_tier, hms_tier, extra_attached_parts, targeting_tier)
 	if m.is_empty():
 		return {}
 

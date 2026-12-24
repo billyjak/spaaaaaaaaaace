@@ -1,0 +1,24 @@
+[gd_resource type="Resource" script_class="WeaponPart" load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://parts/weapon_part.gd" id="1_script"]
+[ext_resource type="PackedScene" path="res://parts/weapons/laser_module.tscn" id="2_vis"]
+
+[resource]
+script = ExtResource("1_script")
+part_name = "85 kW Thermal Laser (Turret)"
+size_class = 3
+tech_tier = 2
+mass_kg = 29.0
+description = "360° powered turret 85 kW thermal laser aimed with Right Stick (+5 kg gimbal). Zero recoil/ammo; dumps 12 kW into your shared HMS while focusing 85 kW on target."
+visual_scene = ExtResource("2_vis")
+weapon_kind = 1
+mount_style = 1
+firing_arc_deg = 360.0
+turret_turn_rate_rad_s = 18.0
+shear_g_limit = 13.5
+max_temp_c = 380.0
+hms_tap_fraction = 0.75
+beam_power_kw = 85.0
+waste_heat_kw = 12.0
+max_range_m = 160.0
+beam_color = Color(1, 0.28, 0.14, 1)

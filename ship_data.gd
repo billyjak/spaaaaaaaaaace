@@ -9,6 +9,7 @@ extends Resource
 @export var thruster: ThrusterPart
 @export var rcs: RCSPart
 @export var hms: ShipPart
+@export var targeting_computer: ShipPart
 @export var aux_parts: Array[ShipPart] = []
 ## Unlimited socket-keyed or internal attachments:
 ## Each item: { "part": ShipPart, "socket": String ("" = internal/offset), "local_offset_m": Vector2 }

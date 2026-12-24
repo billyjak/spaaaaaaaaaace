@@ -1,0 +1,20 @@
+[gd_resource type="Resource" script_class="TargetingComputerPart" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://parts/targeting_computer_part.gd" id="1_script"]
+
+[resource]
+script = ExtResource("1_script")
+part_name = "Precision Gyro FCS Mk.III"
+size_class = 3
+tech_tier = 3
+mass_kg = 7.0
+description = "High-precision gyro-stabilized fire control (~95% hit rate). Tight quadratic lead prediction on target hull."
+lock_range_m = 205.0
+wander_radius_m = 0.86
+wander_freq_hz = 1.85
+lead_accuracy = 0.98
+slew_multiplier = 1.30
+auto_fire_cone_deg = 2.4
+smart_submodule_targeting = false
+accuracy_label = "~95% Hit"
+reticle_color = Color(0.36, 1.0, 0.68, 0.94)

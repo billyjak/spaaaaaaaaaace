@@ -22,11 +22,14 @@ enum RaceState {
 	WRECKED,
 	WATCHING_GHOST,
 	SPECTATING_AI,
+	TEST_RANGE,
 	FINISHED,
 }
 
 const GhostDroneScript = preload("res://ghost_drone.gd")
 const AIShipScript = preload("res://ai_ship.gd")
+const ShipBaseScript = preload("res://ship_base.gd")
+const TargetStatusOverlayScript = preload("res://target_status_overlay.gd")
 const AI_PILOT_PROFILES: Array[Dictionary] = [
 	{"name": "Vega",    "skill": 0.90, "aggression": 0.72, "consistency": 0.85, "tint": Color(1.0, 0.76, 0.28, 1.0)},
 	{"name": "Kestrel", "skill": 0.82, "aggression": 0.84, "consistency": 0.65, "tint": Color(1.0, 0.42, 0.36, 1.0)},
@@ -78,12 +81,15 @@ var _active_ghost_meta: Dictionary = {}
 var _active_target_meta: Dictionary = {}
 var _watch_ghost_mode: bool = false
 var _spectate_ai_mode: bool = false
+var _test_range_mode: bool = false
 var _spectate_ai_index: int = 0
 var _spectate_auto_switch_timer: float = 0.0
 var _recorded_frames: Array = []
 var _recorded_splits: Array[float] = []
 var _ghost_sample_accum: float = 0.0
 var _ai_rivals: Array[RigidBody2D] = []
+var _target_drones: Array[RigidBody2D] = []
+var _target_spawn_counter: int = 0
 
 # UI Nodes (built programmatically inside this full-rect Control so scene stays lightweight)
 var _timer_panel: PanelContainer = null
@@ -98,6 +104,7 @@ var _standings_label: Label = null
 var _pause_panel: PanelContainer = null
 var _btn_pause_resume: Button = null
 var _btn_pause_control_style: Button = null
+var _btn_pause_auto_fire: Button = null
 var _btn_pause_telemetry: Button = null
 var _btn_pause_restart: Button = null
 var _btn_pause_menu: Button = null
@@ -219,6 +226,111 @@ func _clear_ai_rivals() -> void:
 				ai.clear_debris()
 			ai.queue_free()
 	_ai_rivals.clear()
+
+
+func clear_target_drones() -> void:
+	for td in _target_drones:
+		if is_instance_valid(td):
+			if td.has_method("clear_debris"):
+				td.clear_debris()
+			td.queue_free()
+	_target_drones.clear()
+	if _ship != null and _ship.has_method("clear_debris"):
+		_ship.clear_debris()
+	if _ship != null and _ship.get_parent() != null:
+		var fx := _ship.get_parent().get_node_or_null("WeaponFXLayer")
+		if fx != null and fx.has_method("clear_all"):
+			fx.clear_all()
+
+
+func spawn_target_drone(size_idx: int = -1, tier: int = -1, world_pos: Variant = null, drifting: bool = false) -> RigidBody2D:
+	if _ship == null or _ship.get_parent() == null:
+		return null
+	var presets: Array[Vector2i] = [
+		Vector2i(0, 1), # Small Dart T1
+		Vector2i(1, 2), # Medium Vector T2
+		Vector2i(2, 1), # Large Titan T1
+		Vector2i(0, 3), # Small Dart T3
+	]
+	var preset: Vector2i = presets[_target_spawn_counter % presets.size()]
+	var s_idx := clampi(size_idx if size_idx >= 0 else preset.x, 0, 2)
+	var t_num := clampi(tier if tier >= 1 else preset.y, 1, 4)
+	_target_spawn_counter += 1
+
+	var spawn_p: Vector2
+	if world_pos is Vector2:
+		spawn_p = world_pos as Vector2
+	else:
+		var fwd := Vector2.UP.rotated(_ship.global_rotation)
+		var jitter := Vector2.RIGHT.rotated(_ship.global_rotation) * randf_range(-28.0, 28.0)
+		spawn_p = _ship.global_position + fwd * 260.0 + jitter
+
+	var td := RigidBody2D.new()
+	td.name = ("MovingTarget_%d" if drifting else "TargetDrone_%d") % _target_spawn_counter
+	td.gravity_scale = 0.0
+	td.linear_damp = 0.0
+	td.angular_damp = 0.0
+	td.continuous_cd = RigidBody2D.CCD_MODE_CAST_RAY
+	td.set_script(ShipBaseScript)
+	td.starting_ship = s_idx
+	td.starting_tier = t_num
+	td.add_to_group("target_drones")
+
+	var world_parent := _ship.get_parent()
+	if world_parent.is_node_ready():
+		world_parent.add_child(td)
+	else:
+		world_parent.add_child.call_deferred(td)
+
+	td.equip_size_and_tiers(s_idx, t_num, t_num, t_num, t_num)
+	td.place_at_spawn(spawn_p, 0.0, true, true, false)
+	if drifting:
+		var perp := Vector2.RIGHT.rotated(_ship.global_rotation) * (1.0 if (_target_spawn_counter % 2 == 0) else -1.0)
+		td.linear_velocity = perp * randf_range(160.0, 260.0)
+		td.angular_velocity = randf_range(-0.6, 0.6)
+	td.controls_locked = true
+	td.hold_at_start = false
+	if "_active_hull_node" in td and td._active_hull_node != null:
+		td._active_hull_node.modulate = Color(1.0, 0.62, 0.44, 1.0)
+	var overlay := Node2D.new()
+	overlay.name = "TargetStatusOverlay"
+	overlay.set_script(TargetStatusOverlayScript)
+	td.add_child(overlay)
+	if td.has_signal("module_overheated"):
+		td.module_overheated.connect(_on_target_drone_module_overheated.bind(td))
+	if td.has_signal("module_detached"):
+		td.module_detached.connect(_on_target_drone_module_detached.bind(td))
+	if td.has_signal("ship_wrecked"):
+		td.ship_wrecked.connect(_on_target_drone_wrecked.bind(td))
+	_target_drones.append(td)
+	return td
+
+
+func _on_target_drone_module_overheated(mod_name: String, temp_c: float, td: RigidBody2D) -> void:
+	if state != RaceState.TEST_RANGE or _split_label == null:
+		return
+	var label_name := td.name.to_upper() if is_instance_valid(td) else "TARGET"
+	_split_label.text = "%s: %s MELTED! (%.0f°C)" % [label_name, mod_name.to_upper(), temp_c]
+	_split_label.add_theme_color_override("font_color", Color(1.0, 0.44, 0.16, 1.0))
+	_split_flash_timer = 2.0
+
+
+func _on_target_drone_module_detached(mod_name: String, _impact_g: float, td: RigidBody2D) -> void:
+	if state != RaceState.TEST_RANGE or _split_label == null:
+		return
+	var label_name := td.name.to_upper() if is_instance_valid(td) else "TARGET"
+	_split_label.text = "%s: %s DESTROYED!" % [label_name, mod_name.to_upper()]
+	_split_label.add_theme_color_override("font_color", Color(1.0, 0.78, 0.30, 1.0))
+	_split_flash_timer = 1.6
+
+
+func _on_target_drone_wrecked(reason: String, _impact_g: float, td: RigidBody2D) -> void:
+	if state != RaceState.TEST_RANGE or _split_label == null:
+		return
+	var label_name := td.name.to_upper() if is_instance_valid(td) else "TARGET"
+	_split_label.text = "%s DISABLED — %s!" % [label_name, reason.to_upper()]
+	_split_label.add_theme_color_override("font_color", Color(1.0, 0.28, 0.22, 1.0))
+	_split_flash_timer = 2.4
 
 
 func _compute_grid_slot_transform(slot_index: int) -> Dictionary:
@@ -470,10 +582,24 @@ func _set_player_hud_visibility(show_player_hud: bool) -> void:
 	if _ship != null:
 		var heat_panel := _ship.get_node_or_null("TelemetryLayer/HeatGaugePanel") as CanvasItem
 		if heat_panel != null:
-			heat_panel.visible = show_player_hud
+			heat_panel.visible = show_player_hud or _test_range_mode
+		var mm_panel := _ship.get_node_or_null("TelemetryLayer/MinimapPanel") as CanvasItem
+		if mm_panel != null:
+			mm_panel.visible = not _test_range_mode
 		var ctrl_lbl := _ship.get_node_or_null("TelemetryLayer/ControlsPanel/ControlsLabel") as Label
 		if ctrl_lbl != null:
-			if _spectate_ai_mode:
+			if _test_range_mode:
+				ctrl_lbl.text = (
+					"L-Stick: Aim | RT: Thruster\n"
+					+ "LT / Space: Fire Weapons\n"
+					+ "R-Stick: Aim Turrets\n"
+					+ "A: Overburn | LB: Stabilize\n"
+					+ "Y / T: Spawn Target Drone\n"
+					+ "X / C: Clear Targets & Debris\n"
+					+ "Select: Refill & Reset\n"
+					+ "Start: Pause / Menu"
+				)
+			elif _spectate_ai_mode:
 				ctrl_lbl.text = (
 					"LB / RB (or Q / E): Switch AI Cam\n"
 					+ "D-Pad L/R or Tab: Switch AI Cam\n"
@@ -495,8 +621,15 @@ func begin_race(is_restart: bool) -> void:
 
 	var gs := get_node_or_null("/root/GameState")
 	_watch_ghost_mode = bool(gs.watch_ghost_mode) if (gs != null and "watch_ghost_mode" in gs) else false
+	_test_range_mode = (
+		not _watch_ghost_mode
+		and gs != null
+		and "test_range_mode" in gs
+		and bool(gs.test_range_mode)
+	)
 	_spectate_ai_mode = (
 		not _watch_ghost_mode
+		and not _test_range_mode
 		and gs != null
 		and "spectate_ai_mode" in gs
 		and bool(gs.spectate_ai_mode)
@@ -519,6 +652,40 @@ func begin_race(is_restart: bool) -> void:
 	_recorded_frames.clear()
 	_recorded_splits.clear()
 	_ghost_sample_accum = 0.0
+
+	if _test_range_mode:
+		_clear_ghost_drone()
+		_clear_ai_rivals()
+		clear_target_drones()
+		_target_spawn_counter = 0
+		_set_player_hud_visibility(false)
+		if _ship != null:
+			if _ship.has_method("set_spectator_hidden"):
+				_ship.set_spectator_hidden(false)
+			_ship.place_at_spawn(Vector2.ZERO, 0.0, true, true, true)
+			_ship.controls_locked = false
+			_ship.hold_at_start = false
+		# Spawn 3 stationary target drones ahead in open deep space (Small T1, Medium T2, Large T1)
+		spawn_target_drone(0, 1, Vector2(-150.0, -250.0))
+		spawn_target_drone(1, 2, Vector2(0.0, -280.0))
+		spawn_target_drone(2, 1, Vector2(170.0, -250.0))
+		state = RaceState.TEST_RANGE
+		countdown_remaining = 0.0
+		if _finish_panel != null:
+			_finish_panel.visible = false
+		if _pause_panel != null:
+			_pause_panel.visible = false
+		is_paused = false
+		get_tree().paused = false
+		if _split_label != null:
+			_split_label.text = "WEAPONS TEST RANGE — PRESS Y / T TO SPAWN TARGETS"
+			_split_label.add_theme_color_override("font_color", Color(1.0, 0.76, 0.34, 1.0))
+			_split_flash_timer = 3.0
+		if _split_delta_label != null:
+			_split_delta_label.text = ""
+			_split_delta_label.visible = false
+		_update_hud()
+		return
 
 	if _track != null and _track.has_method("set_active_checkpoint"):
 		_track.set_active_checkpoint(0)
@@ -594,9 +761,25 @@ func set_paused(paused_state: bool) -> void:
 		_pause_panel.visible = is_paused
 	if is_paused:
 		_refresh_pause_control_style_button()
+		_refresh_pause_auto_fire_button()
 		_refresh_pause_telemetry_button()
 		if _btn_pause_resume != null:
 			_btn_pause_resume.grab_focus()
+
+
+func _refresh_pause_auto_fire_button() -> void:
+	if _btn_pause_auto_fire == null:
+		return
+	var gs := get_node_or_null("/root/GameState")
+	var af_on := bool(gs.targeting_auto_fire) if (gs != null and "targeting_auto_fire" in gs) else false
+	_btn_pause_auto_fire.text = "Targeting Auto-Fire: %s" % ("ON" if af_on else "OFF")
+
+
+func _on_pause_auto_fire_pressed() -> void:
+	var gs := get_node_or_null("/root/GameState")
+	if gs != null and gs.has_method("toggle_targeting_auto_fire"):
+		gs.toggle_targeting_auto_fire()
+	_refresh_pause_auto_fire_button()
 
 
 func _refresh_pause_control_style_button() -> void:
@@ -630,9 +813,66 @@ func _on_pause_telemetry_pressed() -> void:
 
 
 func _input(event: InputEvent) -> void:
-	if is_paused or not _spectate_ai_mode or _ai_rivals.is_empty():
+	if is_paused or state == RaceState.FINISHED:
 		return
-	if state == RaceState.FINISHED:
+	if state == RaceState.TEST_RANGE:
+		var do_spawn := false
+		var do_spawn_moving := false
+		var do_clear := false
+		var do_toggle_af := false
+		if event is InputEventJoypadButton:
+			var jbt := event as InputEventJoypadButton
+			if jbt.pressed:
+				if jbt.button_index == JOY_BUTTON_Y:
+					do_spawn = true
+				elif jbt.button_index == JOY_BUTTON_RIGHT_SHOULDER:
+					do_spawn_moving = true
+				elif jbt.button_index == JOY_BUTTON_X:
+					do_clear = true
+				elif jbt.button_index == JOY_BUTTON_DPAD_UP:
+					do_toggle_af = true
+		elif event is InputEventKey:
+			var ket := event as InputEventKey
+			if ket.pressed and not ket.echo:
+				if ket.keycode == KEY_T:
+					do_spawn = true
+				elif ket.keycode == KEY_M:
+					do_spawn_moving = true
+				elif ket.keycode == KEY_C:
+					do_clear = true
+				elif ket.keycode == KEY_F:
+					do_toggle_af = true
+		if do_spawn or do_spawn_moving:
+			get_viewport().set_input_as_handled()
+			var td := spawn_target_drone(-1, -1, null, do_spawn_moving)
+			if _split_label != null and td != null:
+				_split_label.text = "SPAWNED %s" % td.name.to_upper()
+				_split_label.add_theme_color_override("font_color", Color(1.0, 0.80, 0.36, 1.0))
+				_split_flash_timer = 1.4
+			_update_hud()
+			return
+		if do_toggle_af:
+			get_viewport().set_input_as_handled()
+			var gs_af := get_node_or_null("/root/GameState")
+			if gs_af != null and gs_af.has_method("toggle_targeting_auto_fire"):
+				var now_on: bool = bool(gs_af.toggle_targeting_auto_fire())
+				if _split_label != null:
+					_split_label.text = "TARGETING AUTO-FIRE: %s" % ("ON" if now_on else "OFF (HOLD LT)")
+					_split_label.add_theme_color_override("font_color", Color(0.40, 1.0, 0.72, 1.0) if now_on else Color(0.75, 0.88, 1.0, 1.0))
+					_split_flash_timer = 1.6
+			_update_hud()
+			return
+		if do_clear:
+			get_viewport().set_input_as_handled()
+			clear_target_drones()
+			if _split_label != null:
+				_split_label.text = "CLEARED TARGETS & DEBRIS"
+				_split_label.add_theme_color_override("font_color", Color(0.55, 0.90, 1.0, 1.0))
+				_split_flash_timer = 1.4
+			_update_hud()
+			return
+		return
+	if not _spectate_ai_mode or _ai_rivals.is_empty():
 		return
 	var step := 0
 	if event is InputEventJoypadButton:
@@ -791,6 +1031,9 @@ func _process(delta: float) -> void:
 								_spectate_ai_index = found_idx
 								_snap_camera_to_spectated_ai()
 								break
+
+		RaceState.TEST_RANGE:
+			race_time += delta
 
 		RaceState.FINISHED:
 			pass
@@ -1314,6 +1557,7 @@ func _on_main_menu_pressed() -> void:
 	var gs := get_node_or_null("/root/GameState")
 	if gs != null:
 		gs.watch_ghost_mode = false
+		gs.test_range_mode = false
 		gs.skip_title_screen = true
 	if ResourceLoader.exists("res://main_menu.tscn"):
 		get_tree().change_scene_to_file("res://main_menu.tscn")
@@ -1376,7 +1620,10 @@ func _get_ship_weight_class_label() -> String:
 
 func _update_hud() -> void:
 	if _timer_label != null:
-		_timer_label.text = format_time(race_time)
+		if state == RaceState.TEST_RANGE:
+			_timer_label.text = "TEST RANGE"
+		else:
+			_timer_label.text = format_time(race_time)
 
 	var standings: Array[Dictionary] = []
 	if not _ai_rivals.is_empty():
@@ -1384,7 +1631,25 @@ func _update_hud() -> void:
 	var watched_ai := get_spectated_ai()
 
 	if _status_label != null:
-		if _watch_ghost_mode:
+		if state == RaceState.TEST_RANGE:
+			var alive_targets := 0
+			for td in _target_drones:
+				if is_instance_valid(td):
+					var ov := td.get_node_or_null("TargetStatusOverlay")
+					var is_dis := (bool(ov.is_target_disabled()) if (ov != null and ov.has_method("is_target_disabled")) else bool(td.is_wrecked))
+					if not is_dis:
+						alive_targets += 1
+			var ammo_txt := "LASER / UNARMED"
+			if _ship != null and _ship.has_method("get_total_ammo_max") and int(_ship.get_total_ammo_max()) > 0:
+				ammo_txt = "AMMO %d / %d" % [int(_ship.get_total_ammo_remaining()), int(_ship.get_total_ammo_max())]
+			var fcs_txt := "MANUAL"
+			if _ship != null and _ship.has_method("has_targeting_computer") and bool(_ship.has_targeting_computer()):
+				var af_tag := "AUTO" if bool(_ship.targeting_auto_fire) else "LT"
+				fcs_txt = "FCS T%d [%s]" % [int(_ship.get_targeting_tier()), af_tag]
+			_status_label.text = "TARGETS: %d (%d intact) | %s | %s | [Y/T] Static [RB/M] Moving [Up/F] AutoFire [X/C] Clear" % [
+				_target_drones.size(), alive_targets, ammo_txt, fcs_txt
+			]
+		elif _watch_ghost_mode:
 			var g_cls := str(_active_ghost_meta.get("ship_class", "Ghost"))
 			var g_code := str(_active_ghost_meta.get("build_code", ""))
 			var g_lg := str(_active_ghost_meta.get("league", "D"))
@@ -1671,8 +1936,8 @@ func _build_ui() -> void:
 	_pause_panel.anchor_bottom = 0.5
 	_pause_panel.offset_left = -210.0
 	_pause_panel.offset_right = 210.0
-	_pause_panel.offset_top = -195.0
-	_pause_panel.offset_bottom = 195.0
+	_pause_panel.offset_top = -225.0
+	_pause_panel.offset_bottom = 225.0
 	_pause_panel.grow_horizontal = Control.GROW_DIRECTION_BOTH
 	_pause_panel.grow_vertical = Control.GROW_DIRECTION_BOTH
 	_pause_panel.add_theme_stylebox_override("panel", _make_panel_style(Color(0.35, 0.82, 1.0, 0.78)))
@@ -1702,6 +1967,12 @@ func _build_ui() -> void:
 	_btn_pause_control_style.custom_minimum_size = Vector2(260.0, 44.0)
 	_btn_pause_control_style.pressed.connect(_on_pause_control_style_pressed)
 	pause_vbox.add_child(_btn_pause_control_style)
+
+	_btn_pause_auto_fire = Button.new()
+	_btn_pause_auto_fire.text = "Targeting Auto-Fire: OFF"
+	_btn_pause_auto_fire.custom_minimum_size = Vector2(260.0, 44.0)
+	_btn_pause_auto_fire.pressed.connect(_on_pause_auto_fire_pressed)
+	pause_vbox.add_child(_btn_pause_auto_fire)
 
 	_btn_pause_telemetry = Button.new()
 	_btn_pause_telemetry.text = "Show Telemetry: OFF"

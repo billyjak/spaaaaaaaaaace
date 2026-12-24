@@ -1,0 +1,39 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="res://ship_module.gd" id="1_mod"]
+
+[node name="AutocannonModule" type="Node2D"]
+script = ExtResource("1_mod")
+role = 4
+mass_weight = 0.14
+shear_g_limit = 16.0
+axial_strength_multiplier = 1.6
+max_temp_c = 420.0
+specific_heat_kj_per_kg_c = 0.55
+hms_tap_fraction = 0.50
+
+[node name="Shape" type="Polygon2D" parent="."]
+z_index = 2
+color = Color(0.46, 0.50, 0.56, 1)
+polygon = PackedVector2Array(-2.8, -4.0, 2.8, -4.0, 3.2, 4.2, -3.2, 4.2)
+
+[node name="AmmoBox" type="Polygon2D" parent="Shape"]
+z_index = 1
+color = Color(0.68, 0.54, 0.24, 1)
+polygon = PackedVector2Array(-2.2, 0.5, 2.2, 0.5, 2.2, 3.6, -2.2, 3.6)
+
+[node name="BarrelPivot" type="Node2D" parent="."]
+z_index = 3
+
+[node name="Barrel" type="Polygon2D" parent="BarrelPivot"]
+color = Color(0.76, 0.80, 0.86, 1)
+polygon = PackedVector2Array(-0.9, -11.5, 0.9, -11.5, 1.2, -2.0, -1.2, -2.0)
+
+[node name="MuzzlePoint" type="Marker2D" parent="BarrelPivot"]
+position = Vector2(0, -12.0)
+
+[node name="MuzzleFlash" type="Polygon2D" parent="BarrelPivot"]
+visible = false
+z_index = 4
+color = Color(1.0, 0.88, 0.42, 0.95)
+polygon = PackedVector2Array(0, -21.0, 3.2, -14.5, 1.2, -12.0, -1.2, -12.0, -3.2, -14.5)

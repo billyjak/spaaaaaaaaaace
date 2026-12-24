@@ -105,6 +105,28 @@ var _holo_overlay: Node2D = null
 
 
 func _ready() -> void:
+	var gs := get_node_or_null("/root/GameState")
+	if gs != null and "test_range_mode" in gs and bool(gs.test_range_mode):
+		visible = false
+		if _outer_line:
+			_outer_line.visible = false
+		if _inner_line:
+			_inner_line.visible = false
+		var outer_col := get_node_or_null("OuterWallCollision") as CollisionPolygon2D
+		if outer_col:
+			outer_col.polygon = PackedVector2Array()
+			outer_col.disabled = true
+		var inner_col := get_node_or_null("InnerWallCollision") as CollisionPolygon2D
+		if inner_col:
+			inner_col.polygon = PackedVector2Array()
+			inner_col.disabled = true
+		outer_points = PackedVector2Array()
+		inner_points = PackedVector2Array()
+		centerline_points = PackedVector2Array()
+		checkpoint_gates.clear()
+		dev_hotkeys_enabled = false
+		return
+
 	visible = true
 	if _outer_line:
 		_outer_line.visible = true
@@ -112,7 +134,6 @@ func _ready() -> void:
 		_inner_line.visible = true
 
 	_ensure_holo_visual_nodes()
-	var gs := get_node_or_null("/root/GameState")
 	if gs != null and bool(gs.launched_from_menu):
 		var info: Dictionary = gs.get_active_track_info()
 		active_track_type = int(info["track_type"]) as TrackType

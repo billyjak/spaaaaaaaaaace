@@ -3,6 +3,7 @@
 [ext_resource type="Texture2D" uid="uid://2gt3xcx1u7rd" path="res://resources/kenney_space-shooter-extension/PNG/Sprites X2/Effects/spaceEffects_018.png" id="1_exhaust"]
 [ext_resource type="PackedScene" uid="uid://crnvk407yitdv" path="res://rcs_thruster_medium.tscn" id="2_rcs"]
 [ext_resource type="Script" path="res://ship_module.gd" id="3_module"]
+[ext_resource type="Script" path="res://hardpoint_socket.gd" id="4_hp"]
 
 [node name="ShipXFrameMedium" type="Node2D"]
 
@@ -149,12 +150,16 @@ position = Vector2(11.375, 0)
 
 [node name="HardpointPortFore" type="Marker2D" parent="."]
 position = Vector2(-13.5, -4.5)
+script = ExtResource("4_hp")
 
 [node name="HardpointStarboardFore" type="Marker2D" parent="."]
 position = Vector2(13.5, -4.5)
+script = ExtResource("4_hp")
 
 [node name="HardpointPortAft" type="Marker2D" parent="."]
 position = Vector2(-13.5, 4.5)
+script = ExtResource("4_hp")
 
 [node name="HardpointStarboardAft" type="Marker2D" parent="."]
 position = Vector2(13.5, 4.5)
+script = ExtResource("4_hp")

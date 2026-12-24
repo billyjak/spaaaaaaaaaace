@@ -14,6 +14,9 @@ const MIN_TOTAL_MASS := 0.01
 const MIN_INERTIA := 0.01
 const ShipModuleScript = preload("res://ship_module.gd")
 const HeatManagementPartScript = preload("res://parts/hms_part.gd")
+const WeaponPartScript = preload("res://parts/weapon_part.gd")
+const TargetingComputerPartScript = preload("res://parts/targeting_computer_part.gd")
+const WeaponFXLayerScript = preload("res://weapon_fx_layer.gd")
 const DebrisBodyScript = preload("res://debris_body.gd")
 
 # ---------------------------------------------------------------------------
@@ -43,7 +46,10 @@ const DebrisBodyScript = preload("res://debris_body.gd")
 @export var installed_thruster: ThrusterPart
 @export var installed_rcs: RCSPart
 @export var installed_hms: ShipPart
+@export var installed_targeting_computer: ShipPart
 @export var installed_aux_parts: Array[ShipPart] = []
+## When true and a TargetingComputerPart is installed, turrets automatically fire on locked targets.
+@export var targeting_auto_fire: bool = false
 ## Unlimited socket-keyed or internal attachments (guns, ballast, targeting computers, etc.).
 ## Each entry: { "id": String, "part": ShipPart, "socket": String, "local_offset_m": Vector2 }
 @export var attached_parts: Array[Dictionary] = []
@@ -153,6 +159,11 @@ var _hull_tier: int = 1
 var _engine_tier: int = 1
 var _rcs_tier: int = 1
 var _hms_tier: int = 1
+var _targeting_tier: int = 0
+var _tc_time: float = 0.0
+var _tc_locked_target: RigidBody2D = null
+var _tc_locked_module_name: String = ""
+var _tc_active_aim_world: Vector2 = Vector2.ZERO
 var _loaded_hull_scene: PackedScene = null
 var _initial_fuel_mass: float = 0.0
 var _dry_mass: float = 0.0
@@ -182,8 +193,9 @@ var _exhaust_base_scale: Vector2 = Vector2.ONE
 #   "i_cm_per_kg": float (moment of inertia per kg about part's own centroid)
 var _modular_parts: Array[Dictionary] = []
 var _aux_mount_positions_m: Array[Vector2] = []
-var _hardpoint_sockets: Dictionary = {} # socket_name -> {node, pos_px, pos_m, rotation}
+var _hardpoint_sockets: Dictionary = {} # socket_name -> {node, pos_px, pos_m, rotation, firing_arc_deg, is_weld_on, structural_g_multiplier}
 var _attached_point_masses: Array[Dictionary] = [] # non-visual attached parts: {id, part, mass_kg, pos_m, socket}
+var _mounted_weapons: Array[Dictionary] = [] # active mounted weapons linked to _modular_parts entries
 var _center_of_mass_m: Vector2 = Vector2.ZERO
 var _main_engine_pos_m: Vector2 = Vector2.ZERO
 var _last_main_engine_torque_nm: float = 0.0
@@ -392,6 +404,34 @@ func _load_hms_part(size_index: int, tier: int) -> ShipPart:
 	return load(path) as ShipPart
 
 
+func _load_targeting_part(tier: int) -> ShipPart:
+	if tier <= 0:
+		return null
+	var t := clampi(tier, 1, 4)
+	return load("res://parts/targeting/targeting_t%d.tres" % t) as ShipPart
+
+
+func has_targeting_computer() -> bool:
+	return installed_targeting_computer != null and installed_targeting_computer is TargetingComputerPartScript
+
+
+func get_targeting_tier() -> int:
+	if has_targeting_computer():
+		return clampi(int(installed_targeting_computer.tech_tier), 1, 4)
+	return 0
+
+
+func get_targeting_lock_info() -> Dictionary:
+	if _tc_locked_target == null or not is_instance_valid(_tc_locked_target):
+		return {}
+	return {
+		"target": _tc_locked_target,
+		"module_name": _tc_locked_module_name,
+		"aim_world": _tc_active_aim_world,
+		"tier": get_targeting_tier(),
+	}
+
+
 func get_build_tiers() -> Dictionary:
 	var hms_t := 0
 	if has_hms() and installed_hms != null:
@@ -402,6 +442,7 @@ func get_build_tiers() -> Dictionary:
 		"engine_tier": clampi(installed_thruster.tech_tier if installed_thruster != null else _engine_tier, 1, 4),
 		"rcs_tier": clampi(installed_rcs.tech_tier if installed_rcs != null else _rcs_tier, 1, 4),
 		"hms_tier": hms_t,
+		"targeting_tier": get_targeting_tier(),
 	}
 
 
@@ -414,6 +455,7 @@ func equip_ship(data: ShipData) -> void:
 	installed_thruster = data.thruster
 	installed_rcs = data.rcs
 	installed_hms = data.hms
+	installed_targeting_computer = data.targeting_computer if "targeting_computer" in data else null
 	installed_aux_parts = data.aux_parts.duplicate()
 	attached_parts.clear()
 	if "attached_parts" in data:
@@ -444,13 +486,15 @@ func equip_size_and_tiers(
 	engine_tier: int,
 	rcs_tier: int,
 	hms_tier: int = -1,
-	extra_attached_parts: Array = []
+	extra_attached_parts: Array = [],
+	targeting_tier: int = 0
 ) -> void:
 	_active_size_index = clampi(size_index, 0, 2)
 	_hull_tier = clampi(hull_tier, 1, 4)
 	_engine_tier = clampi(engine_tier, 1, 4)
 	_rcs_tier = clampi(rcs_tier, 1, 4)
 	_hms_tier = clampi(hms_tier if hms_tier >= 0 else _hull_tier, 0, 4)
+	_targeting_tier = clampi(targeting_tier, 0, 4)
 
 	var base_preset: ShipData = ship_small
 	match _active_size_index:
@@ -465,12 +509,14 @@ func equip_size_and_tiers(
 	var eng_res := _load_thruster_part(_active_size_index, _engine_tier)
 	var rcs_res := _load_rcs_part(_active_size_index, _rcs_tier)
 	var hms_res := _load_hms_part(_active_size_index, _hms_tier)
+	var tc_res := _load_targeting_part(_targeting_tier)
 
 	_active_ship_name = base_preset.ship_name if base_preset != null else SIZE_KEYS[_active_size_index].capitalize()
 	installed_hull = hull_res if hull_res != null else (base_preset.hull if base_preset != null else null)
 	installed_thruster = eng_res if eng_res != null else (base_preset.thruster if base_preset != null else null)
 	installed_rcs = rcs_res if rcs_res != null else (base_preset.rcs if base_preset != null else null)
 	installed_hms = null if _hms_tier == 0 else (hms_res if hms_res != null else (base_preset.hms if base_preset != null else null))
+	installed_targeting_computer = null if _targeting_tier == 0 else tc_res
 	installed_aux_parts = base_preset.aux_parts.duplicate() if base_preset != null else []
 	attached_parts.clear()
 	if base_preset != null and "attached_parts" in base_preset:
@@ -755,6 +801,7 @@ func place_at_spawn(
 				_active_hull_node.modulate = Color.WHITE
 				_active_hull_node.z_index = 0
 			_reset_module_thermals()
+			_reset_module_health_and_weapons()
 			_recalculate_mass_and_inertia()
 			_recalculate_propulsion()
 	if snap_camera:
@@ -862,6 +909,7 @@ func abandon_current_drone_as_derelict() -> RigidBody2D:
 	_active_collisions.clear()
 	_part_collider_map.clear()
 	_modular_parts.clear()
+	_mounted_weapons.clear()
 	_rcs_nozzles.clear()
 	_exhaust_sprite = null
 	_hull_damaged = true
@@ -1098,6 +1146,7 @@ func _rebuild_hull_visuals(clear_existing_debris: bool = true) -> void:
 	_active_collisions.clear()
 	_part_collider_map.clear()
 	_modular_parts.clear()
+	_mounted_weapons.clear()
 	_aux_mount_positions_m.clear()
 	_hardpoint_sockets.clear()
 	_attached_point_masses.clear()
@@ -1150,11 +1199,17 @@ func _rebuild_hull_visuals(clear_existing_debris: bool = true) -> void:
 						continue
 					if cname_lower.begins_with("hardpoint"):
 						var hx := _get_transform_relative_to_ship(child as Node2D)
+						var s_arc := float(child.firing_arc_deg) if ("firing_arc_deg" in child) else 360.0
+						var s_weld := bool(child.is_weld_on) if ("is_weld_on" in child) else false
+						var s_gmult := float(child.structural_g_multiplier) if ("structural_g_multiplier" in child) else 1.0
 						_hardpoint_sockets[String(child.name)] = {
 							"node": child as Marker2D,
 							"pos_px": hx.origin,
 							"pos_m": hx.origin * inv_ppm,
 							"rotation": hx.get_rotation(),
+							"firing_arc_deg": s_arc,
+							"is_weld_on": s_weld,
+							"structural_g_multiplier": s_gmult,
 						}
 						continue
 				if not (child is Node2D):
@@ -1224,6 +1279,7 @@ func _rebuild_hull_visuals(clear_existing_debris: bool = true) -> void:
 				var part_xform := _get_transform_relative_to_ship(part_node)
 				var axis_local := part_xform.basis_xform(Vector2.UP).normalized()
 
+				var max_hp_mod := _compute_module_max_hp(role)
 				_modular_parts.append({
 					"node": part_node,
 					"collider": col_poly,
@@ -1248,6 +1304,11 @@ func _rebuild_hull_visuals(clear_existing_debris: bool = true) -> void:
 					"temp_c": base_temp_c,
 					"internal_heat_kw": 0.0,
 					"external_heat_kw": 0.0,
+					"weapon_heat_kw": 0.0,
+					"laser_ext_heat_kw": 0.0,
+					"hp": max_hp_mod,
+					"max_hp": max_hp_mod,
+					"hit_flash_timer": 0.0,
 					"melted": false,
 				})
 				_initial_total_hull_weight += weight
@@ -1292,6 +1353,15 @@ func _spawn_attached_part_modules() -> void:
 			var offset_m: Vector2 = item.get("local_offset_m", Vector2.ZERO) as Vector2
 			pos_px = offset_m * ppm
 
+		var mount_dir_deg := float(item.get("mount_dir_deg", 0.0))
+		if absf(mount_dir_deg) > 0.01:
+			var is_turret_part := (
+				part is WeaponPartScript
+				and int((part as WeaponPartScript).mount_style) != int(WeaponPartScript.MountStyle.FIXED)
+			)
+			if not is_turret_part:
+				rot_rad += deg_to_rad(mount_dir_deg)
+
 		if part.visual_scene != null:
 			var mod_inst := part.visual_scene.instantiate() as Node2D
 			if mod_inst != null:
@@ -1323,7 +1393,13 @@ func _spawn_attached_part_modules() -> void:
 
 				var part_xform := _get_transform_relative_to_ship(mod_inst)
 				var axis_local := part_xform.basis_xform(Vector2.UP).normalized()
-				_modular_parts.append({
+				var sock_g_mult := 1.0
+				var sock_arc_deg := 360.0
+				if not socket_name.is_empty() and _hardpoint_sockets.has(socket_name):
+					sock_g_mult = float((_hardpoint_sockets[socket_name] as Dictionary).get("structural_g_multiplier", 1.0))
+					sock_arc_deg = float((_hardpoint_sockets[socket_name] as Dictionary).get("firing_arc_deg", 360.0))
+				var att_max_hp := _compute_module_max_hp(ShipModuleScript.ModuleRole.HARDPOINT_MOUNT)
+				var mod_entry := {
 					"node": mod_inst,
 					"collider": col_poly,
 					"shape": shape_poly,
@@ -1335,7 +1411,7 @@ func _spawn_attached_part_modules() -> void:
 					"attached_part": part,
 					"mount_id": mount_id,
 					"mounted_socket_name": socket_name,
-					"shear_g_limit": maxf(part.shear_g_limit, 1.0),
+					"shear_g_limit": maxf(part.shear_g_limit * sock_g_mult, 1.0),
 					"axial_strength_multiplier": maxf(part.axial_strength_multiplier, 1.0),
 					"tensile_g_limit": maxf(part.tensile_g_limit, 10.0),
 					"weld_variance": randf_range(0.97, 1.03),
@@ -1351,8 +1427,42 @@ func _spawn_attached_part_modules() -> void:
 					"temp_c": 20.0,
 					"internal_heat_kw": 0.0,
 					"external_heat_kw": 0.0,
+					"weapon_heat_kw": 0.0,
+					"laser_ext_heat_kw": 0.0,
+					"hp": att_max_hp,
+					"max_hp": att_max_hp,
+					"hit_flash_timer": 0.0,
 					"melted": false,
-				})
+				}
+				_modular_parts.append(mod_entry)
+
+				if part is WeaponPartScript:
+					var wpart := part as WeaponPartScript
+					var eff_arc := minf(float(wpart.firing_arc_deg), sock_arc_deg)
+					if int(wpart.mount_style) == int(WeaponPartScript.MountStyle.FIXED):
+						eff_arc = 0.0
+					var pivot := mod_inst.get_node_or_null("BarrelPivot") as Node2D
+					var muzzle := pivot.get_node_or_null("MuzzlePoint") as Marker2D if pivot != null else null
+					var mflash := pivot.get_node_or_null("MuzzleFlash") as CanvasItem if pivot != null else null
+					var w_entry := {
+						"part": wpart,
+						"node": mod_inst,
+						"module_entry": mod_entry,
+						"socket": socket_name,
+						"pivot": pivot,
+						"muzzle": muzzle,
+						"muzzle_flash": mflash,
+						"firing_arc_deg": eff_arc,
+						"ammo_remaining": int(wpart.max_ammo) if int(wpart.weapon_kind) == int(WeaponPartScript.WeaponKind.KINETIC_AUTOCANNON) else 0,
+						"shots_fired": 0,
+						"cooldown": 0.05,
+						"flash_timer": 0.0,
+						"local_aim_angle": 0.0,
+						"mount_dir_deg": mount_dir_deg,
+						"tc_phase": float(idx) * 1.93 + 0.37,
+					}
+					mod_entry["weapon_ref"] = w_entry
+					_mounted_weapons.append(w_entry)
 				continue
 
 		# Internal / non-visual attached part: exact position-based point mass & inertia
@@ -1494,6 +1604,18 @@ func _recalculate_mass_and_inertia() -> void:
 				engine_pos_count += 1
 			elif role == ShipModuleScript.ModuleRole.HARDPOINT_MOUNT:
 				part_dry_kg += maxf(float(part.get("attached_part_mass_kg", 0.0)), 0.0)
+				# Live kinetic ammo mass sheds in real time at the gun's exact hardpoint position!
+				if part.has("weapon_ref"):
+					var wref: Dictionary = part["weapon_ref"] as Dictionary
+					var wp: WeaponPartScript = wref.get("part", null) as WeaponPartScript
+					if wp != null:
+						var ammo_kg := wp.get_ammo_mass_kg(int(wref.get("ammo_remaining", 0)))
+						if ammo_kg > 0.0:
+							mass_elements.append({
+								"mass": ammo_kg,
+								"pos_m": centroid_m,
+								"i_cm_per_kg": i_cm_per_kg,
+							})
 
 			if part_dry_kg > 0.0:
 				dry += part_dry_kg
@@ -1546,6 +1668,13 @@ func _recalculate_mass_and_inertia() -> void:
 						mass_elements.append({"mass": per_mount_hms, "pos_m": mount_pos_m, "i_cm_per_kg": 0.0})
 				else:
 					mass_elements.append({"mass": hms_kg, "pos_m": Vector2.ZERO, "i_cm_per_kg": 0.0})
+
+		# Dedicated Avionics Bay: Targeting Computer adds real core mass (zero CoM shift)
+		if installed_targeting_computer != null:
+			var tc_kg := maxf(installed_targeting_computer.mass_kg, 0.0)
+			if tc_kg > 0.0:
+				dry += tc_kg
+				mass_elements.append({"mass": tc_kg, "pos_m": Vector2.ZERO, "i_cm_per_kg": 0.0})
 
 		# Distribute each installed aux part symmetrically across AuxMount* markers
 		# (e.g., paired port/starboard mounts) so symmetric gear stays balanced in CoM
@@ -1602,6 +1731,9 @@ func _recalculate_mass_and_inertia() -> void:
 		# so wall/ship collision spin matches real-world rotational inertia!
 		var ppm_sq := maxf(pixels_per_meter, 0.001) * maxf(pixels_per_meter, 0.001)
 		inertia = _inertia_si * ppm_sq
+		if get_rid().is_valid():
+			PhysicsServer2D.body_set_param(get_rid(), PhysicsServer2D.BODY_PARAM_MASS, mass)
+			PhysicsServer2D.body_set_param(get_rid(), PhysicsServer2D.BODY_PARAM_INERTIA, inertia)
 		return
 
 	# Legacy single-collider hull path: uniform-radius inertia approximation around origin
@@ -2027,6 +2159,10 @@ func _execute_detach_module(info: Dictionary) -> void:
 		if _exhaust_sprite != null and (not is_instance_valid(_exhaust_sprite) or part_node.is_ancestor_of(_exhaust_sprite)):
 			_exhaust_sprite = null
 
+	# 3b) If a mounted weapon detached, remove it from active weapons so it stops firing & drops ammo mass
+	if entry.has("weapon_ref"):
+		_mounted_weapons.erase(entry["weapon_ref"])
+
 	_modular_parts.erase(entry)
 
 	# 4) Spawn zero-G RigidBody2D debris with exact world transform, mass, inertia, and velocity
@@ -2198,6 +2334,8 @@ func _physics_process(delta: float) -> void:
 	var desired_rcs_torque := 0.0
 	var desired_rcs_linear_n := 0.0
 	var desired_rcs_linear_dir_world := Vector2.ZERO
+	var cmd_fire_weapons := false
+	var cmd_aim_stick := Vector2.ZERO
 	_last_main_engine_torque_nm = 0.0
 
 	if hold_at_start:
@@ -2206,6 +2344,8 @@ func _physics_process(delta: float) -> void:
 
 	if not controls_locked:
 		var cmd := _get_pilot_command(delta)
+		cmd_fire_weapons = bool(cmd.get("fire_weapons", false))
+		cmd_aim_stick = cmd.get("aim_stick", Vector2.ZERO) as Vector2
 
 		# Main thruster throttle
 		var cmd_throttle := clampf(float(cmd.get("throttle", 0.0)), 0.0, 1.0)
@@ -2363,6 +2503,10 @@ func _physics_process(delta: float) -> void:
 
 		# Immediately reflect burned fuel in mass & inertia for this frame's telemetry
 		_recalculate_mass_and_inertia()
+
+	# Mounted hardpoint weapons (Fixed & Turret Kinetic Autocannons + Shared-HMS Thermal Lasers)
+	if not _mounted_weapons.is_empty():
+		_step_weapons(delta, cmd_fire_weapons and not hold_at_start and not controls_locked and not is_wrecked, cmd_aim_stick)
 
 	# 4-Stage Isolated Modular Thermal Solver + Closed-Form Equal-TTO Redistribution
 	is_overburning = overburn_active and overburn_burn_fraction > 0.01
@@ -2571,14 +2715,19 @@ func _update_module_thermal_glow(entry: Dictionary) -> void:
 	var max_t: float = entry["max_temp_c"]
 	var cur_t: float = entry["temp_c"]
 	var frac := clampf((cur_t - base_t) / maxf(max_t - base_t, 1.0), 0.0, 1.0)
+	var final_col := base_col
 	if frac <= 0.12:
-		shape_poly.color = base_col
+		final_col = base_col
 	elif frac <= 0.68:
 		var t := (frac - 0.12) / 0.56
-		shape_poly.color = base_col.lerp(Color(1.0, 0.24, 0.08, 1.0), t)
+		final_col = base_col.lerp(Color(1.0, 0.24, 0.08, 1.0), t)
 	else:
 		var t := (frac - 0.68) / 0.32
-		shape_poly.color = Color(1.0, 0.24, 0.08, 1.0).lerp(Color(1.0, 0.88, 0.58, 1.0), t)
+		final_col = Color(1.0, 0.24, 0.08, 1.0).lerp(Color(1.0, 0.88, 0.58, 1.0), t)
+	var flash_t: float = float(entry.get("hit_flash_timer", 0.0))
+	if flash_t > 0.0:
+		final_col = final_col.lerp(Color(1.0, 0.96, 0.72, 1.0), clampf(flash_t / 0.10, 0.0, 1.0))
+	shape_poly.color = final_col
 
 
 func _step_thermal_system(delta: float, active_throttle: float, overburn_burn_fraction: float) -> void:
@@ -2643,9 +2792,15 @@ func _step_thermal_system(delta: float, active_throttle: float, overburn_burn_fr
 		var int_kw: float = float(entry["natural_idle_heat_kw"])
 		if role == ShipModuleScript.ModuleRole.MAIN_ENGINE and _has_main_engine and not bool(entry["melted"]):
 			int_kw += active_engine_heat_kw
+		if not bool(entry["melted"]):
+			int_kw += maxf(float(entry.get("weapon_heat_kw", 0.0)), 0.0)
 		entry["internal_heat_kw"] = int_kw
+		entry["weapon_heat_kw"] = 0.0
 
-		var ext_kw := maxf(float(entry["external_heat_kw"]), 0.0)
+		var ext_kw := maxf(float(entry["external_heat_kw"]), 0.0) + maxf(float(entry.get("laser_ext_heat_kw", 0.0)), 0.0)
+		entry["laser_ext_heat_kw"] = 0.0
+		if float(entry.get("hit_flash_timer", 0.0)) > 0.0:
+			entry["hit_flash_timer"] = maxf(float(entry["hit_flash_timer"]) - delta, 0.0)
 		var q_in := int_kw + ext_kw
 		var cap_per_c := _compute_module_thermal_capacity_kj_per_c(entry)
 		var base_t: float = entry["baseline_temp_c"]
@@ -2937,6 +3092,612 @@ func _update_rcs_visuals(applied_throttles: PackedFloat32Array, delta: float) ->
 		var is_on := _step_rcs_valve(nozzle, desired_on, delta)
 		if is_instance_valid(nozzle_node):
 			nozzle_node.visible = is_on
+
+
+# ---------------------------------------------------------------------------
+# Mounted Hardpoint Weapons, Per-Module Structural HP, Recoil & Laser Combat
+# ---------------------------------------------------------------------------
+func _compute_module_max_hp(role: int) -> float:
+	var tier_mult := 1.0
+	match clampi(_hull_tier, 1, 4):
+		2:
+			tier_mult = 1.45
+		3:
+			tier_mult = 2.00
+		4:
+			tier_mult = 2.75
+	match role:
+		ShipModuleScript.ModuleRole.FUEL_TANK:
+			return 154.0 * tier_mult
+		ShipModuleScript.ModuleRole.MAIN_ENGINE:
+			return 110.0 * tier_mult
+		ShipModuleScript.ModuleRole.TRANSMITTER:
+			return 66.0 * tier_mult
+		ShipModuleScript.ModuleRole.HARDPOINT_MOUNT:
+			return 80.0 * tier_mult
+		_:
+			return 85.0 * tier_mult
+
+
+func _reset_module_health_and_weapons() -> void:
+	for entry in _modular_parts:
+		var mhp := _compute_module_max_hp(int(entry["role"]))
+		entry["max_hp"] = mhp
+		entry["hp"] = mhp
+		entry["hit_flash_timer"] = 0.0
+		entry["weapon_heat_kw"] = 0.0
+		entry["laser_ext_heat_kw"] = 0.0
+	for w in _mounted_weapons:
+		var wp: WeaponPartScript = w.get("part", null) as WeaponPartScript
+		if wp != null:
+			w["ammo_remaining"] = int(wp.max_ammo) if int(wp.weapon_kind) == int(WeaponPartScript.WeaponKind.KINETIC_AUTOCANNON) else 0
+		w["shots_fired"] = 0
+		w["cooldown"] = 0.05
+		w["flash_timer"] = 0.0
+		w["local_aim_angle"] = 0.0
+		var pv: Node2D = w.get("pivot", null) as Node2D
+		if is_instance_valid(pv):
+			pv.rotation = 0.0
+		var mf: CanvasItem = w.get("muzzle_flash", null) as CanvasItem
+		if is_instance_valid(mf):
+			mf.visible = false
+
+
+func has_weapons() -> bool:
+	return not _mounted_weapons.is_empty()
+
+
+func has_turret_weapon() -> bool:
+	for w in _mounted_weapons:
+		if float(w.get("firing_arc_deg", 0.0)) > 1.0:
+			return true
+	return false
+
+
+func get_total_ammo_remaining() -> int:
+	var total := 0
+	for w in _mounted_weapons:
+		total += int(w.get("ammo_remaining", 0))
+	return total
+
+
+func get_total_ammo_max() -> int:
+	var total := 0
+	for w in _mounted_weapons:
+		var wp: WeaponPartScript = w.get("part", null) as WeaponPartScript
+		if wp != null and int(wp.weapon_kind) == int(WeaponPartScript.WeaponKind.KINETIC_AUTOCANNON):
+			total += int(wp.max_ammo)
+	return total
+
+
+func get_mounted_weapons_summary() -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for w in _mounted_weapons:
+		var wp: WeaponPartScript = w.get("part", null) as WeaponPartScript
+		if wp == null:
+			continue
+		out.append({
+			"name": wp.part_name,
+			"socket": str(w.get("socket", "")),
+			"kind": int(wp.weapon_kind),
+			"is_turret": float(w.get("firing_arc_deg", 0.0)) > 1.0,
+			"ammo": int(w.get("ammo_remaining", 0)),
+			"max_ammo": int(wp.max_ammo),
+		})
+	return out
+
+
+func _get_weapon_fx_layer() -> Node2D:
+	var parent_node := get_parent()
+	if parent_node == null:
+		return null
+	var existing := parent_node.get_node_or_null("WeaponFXLayer") as Node2D
+	if existing != null:
+		return existing
+	var fx := Node2D.new()
+	fx.name = "WeaponFXLayer"
+	fx.set_script(WeaponFXLayerScript)
+	if parent_node.is_node_ready():
+		parent_node.add_child(fx)
+	else:
+		parent_node.add_child.call_deferred(fx)
+	return fx
+
+
+func _is_valid_targeting_candidate(other: RigidBody2D, max_range_px: float) -> bool:
+	if other == null or not is_instance_valid(other) or other == self:
+		return false
+	if "is_wrecked" in other and bool(other.is_wrecked):
+		return false
+	if "_wreck_drifting_z" in other and bool(other._wreck_drifting_z):
+		return false
+	if "_spectator_hidden" in other and bool(other._spectator_hidden):
+		return false
+	# Skip already-disabled Test Range dummy drones so turrets smoothly move to the next intact drone
+	if other.is_in_group("target_drones") and "_has_main_engine" in other and not bool(other._has_main_engine):
+		return false
+	if global_position.distance_squared_to(other.global_position) > max_range_px * max_range_px:
+		return false
+	return true
+
+
+func _find_best_target_ship(max_range_px: float) -> RigidBody2D:
+	if get_tree() == null:
+		return null
+	var best: RigidBody2D = null
+	var best_score := INF
+	var prev_valid := _is_valid_targeting_candidate(_tc_locked_target, max_range_px)
+	for node in get_tree().get_nodes_in_group("ships"):
+		var cand := node as RigidBody2D
+		if not _is_valid_targeting_candidate(cand, max_range_px):
+			continue
+		var dist := global_position.distance_to(cand.global_position)
+		# Slight hysteresis prevents ping-ponging between equidistant targets
+		var score := dist * (0.85 if (prev_valid and cand == _tc_locked_target) else 1.0)
+		if score < best_score:
+			best_score = score
+			best = cand
+	return best
+
+
+func get_priority_target_module(
+	is_thermal: bool,
+	shooter_muzzle_world: Variant = null,
+	space_state: PhysicsDirectSpaceState2D = null,
+	shooter_rid: RID = RID()
+) -> Dictionary:
+	var com_world := global_transform * center_of_mass
+	var fallback := {
+		"world_pos": com_world,
+		"offset_world": com_world - global_position,
+		"name": "HULL",
+		"role": ShipModuleScript.ModuleRole.FUEL_TANK,
+	}
+	if _modular_parts.is_empty():
+		return fallback
+
+	var ppm := maxf(pixels_per_meter, 0.001)
+	var candidates: Array[Dictionary] = []
+	for entry in _modular_parts:
+		var part_node: Node2D = entry.get("node", null) as Node2D
+		if not is_instance_valid(part_node) or bool(entry.get("melted", false)):
+			continue
+		var role: int = int(entry.get("role", ShipModuleScript.ModuleRole.STRUCTURE))
+		var prio := 50
+		if is_thermal:
+			# Thermal Laser Priority: Transmitter (100°C, 0.35 tap) > FuelTank (220°C) > Hardpoints > Trusses
+			# Explicitly avoids MainEngine (600°C ceiling + 1.0 HMS cooling tap = worst laser target!)
+			match role:
+				ShipModuleScript.ModuleRole.TRANSMITTER:
+					prio = 0
+				ShipModuleScript.ModuleRole.FUEL_TANK:
+					prio = 1
+				ShipModuleScript.ModuleRole.HARDPOINT_MOUNT:
+					prio = 2
+				ShipModuleScript.ModuleRole.STRUCTURE:
+					prio = 3
+				ShipModuleScript.ModuleRole.MAIN_ENGINE:
+					prio = 99
+				_:
+					prio = 4
+		else:
+			# Kinetic Autocannon Priority: Transmitter (66 HP) > MainEngine (110 HP) > FuelTank > Hardpoints > Trusses
+			match role:
+				ShipModuleScript.ModuleRole.TRANSMITTER:
+					prio = 0
+				ShipModuleScript.ModuleRole.MAIN_ENGINE:
+					prio = 1
+				ShipModuleScript.ModuleRole.FUEL_TANK:
+					prio = 2
+				ShipModuleScript.ModuleRole.HARDPOINT_MOUNT:
+					prio = 3
+				ShipModuleScript.ModuleRole.STRUCTURE:
+					prio = 4
+				_:
+					prio = 5
+		var props := _compute_module_mass_and_inertia(entry)
+		var mod_world := global_transform * ((props["com_ship_m"] as Vector2) * ppm)
+		candidates.append({
+			"prio": prio,
+			"node": part_node,
+			"world_pos": mod_world,
+			"offset_world": mod_world - global_position,
+			"name": str(entry.get("name", "HULL")),
+			"role": role,
+		})
+
+	if candidates.is_empty():
+		return fallback
+
+	candidates.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		var pa := int(a["prio"])
+		var pb := int(b["prio"])
+		if pa != pb:
+			return pa < pb
+		if shooter_muzzle_world is Vector2:
+			var m_pos := shooter_muzzle_world as Vector2
+			return m_pos.distance_squared_to(a["world_pos"] as Vector2) < m_pos.distance_squared_to(b["world_pos"] as Vector2)
+		return false
+	)
+
+	# True per-module line-of-sight occlusion check (for BOTH Kinetic and Thermal T4 locks):
+	# Walk the weapon's priority list and lock the highest-priority module whose collider is
+	# actually the FIRST part struck by a ray from the shooter's muzzle.
+	if shooter_muzzle_world is Vector2 and space_state != null:
+		var m_pos := shooter_muzzle_world as Vector2
+		var first_hit_fallback: Dictionary = {}
+		for cand in candidates:
+			var aim_p: Vector2 = cand["world_pos"] as Vector2
+			var to_mod := aim_p - m_pos
+			if to_mod.length_squared() < 1.0:
+				return cand
+			var ray_dir := to_mod.normalized()
+			var query := PhysicsRayQueryParameters2D.create(m_pos, aim_p + ray_dir * 6.0)
+			query.collide_with_areas = false
+			query.collide_with_bodies = true
+			if shooter_rid.is_valid():
+				query.exclude = [shooter_rid]
+			var hit := space_state.intersect_ray(query)
+			if not hit.is_empty() and hit.get("collider", null) == self:
+				var hit_entry := _find_entry_for_shape_index(int(hit.get("shape", 0)))
+				if not hit_entry.is_empty():
+					var hit_node: Node2D = hit_entry.get("node", null) as Node2D
+					if hit_node == (cand["node"] as Node2D):
+						return cand
+					if first_hit_fallback.is_empty() and (not is_thermal or int(hit_entry.get("role", -1)) != ShipModuleScript.ModuleRole.MAIN_ENGINE):
+						for c2 in candidates:
+							if (c2["node"] as Node2D) == hit_node:
+								first_hit_fallback = c2
+								break
+		if not first_hit_fallback.is_empty():
+			return first_hit_fallback
+
+	return candidates[0]
+
+
+static func _solve_ballistic_lead_time(rel_pos: Vector2, rel_vel: Vector2, proj_speed: float) -> float:
+	if proj_speed <= 1.0:
+		return 0.0
+	var a := rel_vel.length_squared() - proj_speed * proj_speed
+	var b := 2.0 * rel_pos.dot(rel_vel)
+	var c := rel_pos.length_squared()
+	if absf(a) < 1e-4:
+		if absf(b) < 1e-4:
+			return 0.0
+		return clampf(-c / b, 0.0, 0.85)
+	var disc := b * b - 4.0 * a * c
+	if disc < 0.0:
+		return clampf(rel_pos.length() / proj_speed, 0.0, 0.85)
+	var sq := sqrt(disc)
+	var t1 := (-b - sq) / (2.0 * a)
+	var t2 := (-b + sq) / (2.0 * a)
+	var best_t := INF
+	if t1 > 0.0:
+		best_t = minf(best_t, t1)
+	if t2 > 0.0:
+		best_t = minf(best_t, t2)
+	if best_t == INF:
+		return clampf(rel_pos.length() / proj_speed, 0.0, 0.85)
+	return clampf(best_t, 0.0, 0.85)
+
+
+func _step_weapons(delta: float, fire_pressed: bool, aim_stick: Vector2) -> void:
+	if delta <= 0.0:
+		return
+	_tc_time += delta
+	var ppm := maxf(pixels_per_meter, 0.001)
+	var fx := _get_weapon_fx_layer()
+	var space_state := get_world_2d().direct_space_state if get_world_2d() != null else null
+	var ship_com_world := global_transform * center_of_mass
+	var mass_changed := false
+
+	var tc: TargetingComputerPartScript = installed_targeting_computer as TargetingComputerPartScript
+	var manual_override := aim_stick.length() > 0.16
+	var locked_target: RigidBody2D = null
+	if tc != null and has_turret_weapon():
+		locked_target = _find_best_target_ship(maxf(float(tc.lock_range_m), 20.0) * ppm)
+	_tc_locked_target = locked_target
+	_tc_locked_module_name = ""
+	var registered_reticle := false
+
+	for w in _mounted_weapons:
+		var wp: WeaponPartScript = w.get("part", null) as WeaponPartScript
+		var mod_node: Node2D = w.get("node", null) as Node2D
+		var mod_entry: Dictionary = w.get("module_entry", {}) as Dictionary
+		if wp == null or not is_instance_valid(mod_node) or bool(mod_entry.get("melted", false)):
+			continue
+
+		var pivot: Node2D = w.get("pivot", null) as Node2D
+		var muzzle: Marker2D = w.get("muzzle", null) as Marker2D
+		var mflash: CanvasItem = w.get("muzzle_flash", null) as CanvasItem
+		var is_thermal := int(wp.weapon_kind) == int(WeaponPartScript.WeaponKind.THERMAL_LASER)
+
+		# 1) Aim Fixed vs. Turret BarrelPivot (Manual R-Stick overrides Targeting Computer)
+		var arc_deg: float = float(w.get("firing_arc_deg", 0.0))
+		var cur_local_rot: float = float(w.get("local_aim_angle", 0.0))
+		var tc_wants_auto_fire := false
+		if arc_deg > 1.0:
+			var desired_local_rot := 0.0
+			var slew_mult := 1.0
+			if manual_override:
+				# Single true circular (radial) deadzone on raw stick vector — zero cardinal axis snapping
+				var desired_world_rot := aim_stick.angle() + PI * 0.5
+				desired_local_rot = wrapf(desired_world_rot - mod_node.global_rotation, -PI, PI)
+				if arc_deg < 359.0:
+					var half_arc_rad := deg_to_rad(arc_deg * 0.5)
+					desired_local_rot = clampf(desired_local_rot, -half_arc_rad, half_arc_rad)
+			elif tc != null and locked_target != null and is_instance_valid(locked_target):
+				slew_mult = maxf(float(tc.slew_multiplier), 0.25)
+				var ref_muzzle: Vector2 = muzzle.global_position if is_instance_valid(muzzle) else mod_node.global_position
+				var aim_info: Dictionary
+				if bool(tc.smart_submodule_targeting) and locked_target.has_method("get_priority_target_module"):
+					aim_info = locked_target.get_priority_target_module(is_thermal, ref_muzzle, space_state, get_rid())
+				else:
+					var t_com := locked_target.global_transform * locked_target.center_of_mass
+					aim_info = {
+						"world_pos": t_com,
+						"offset_world": t_com - locked_target.global_position,
+						"name": "HULL",
+					}
+
+				var base_aim_world: Vector2 = aim_info["world_pos"] as Vector2
+				var mod_offset_world: Vector2 = aim_info["offset_world"] as Vector2
+				var t_lead := 0.0
+				if not is_thermal:
+					var v_muz_px := maxf(float(wp.muzzle_velocity_m_s), 50.0) * ppm
+					var t_exact := _solve_ballistic_lead_time(
+						base_aim_world - ref_muzzle,
+						locked_target.linear_velocity - linear_velocity,
+						v_muz_px
+					)
+					t_lead = t_exact * clampf(float(tc.lead_accuracy), 0.0, 1.0)
+
+				var pred_ship_pos := locked_target.global_position + locked_target.linear_velocity * t_lead
+				var pred_offset := mod_offset_world.rotated(locked_target.angular_velocity * t_lead)
+				var pred_aim_world := pred_ship_pos + pred_offset
+
+				# Apply smooth PID tracking wander for T1..T3 (0.0 m for apex T4!)
+				var wander_m := maxf(float(tc.wander_radius_m), 0.0)
+				var noisy_aim_world := pred_aim_world
+				if wander_m > 0.001:
+					var to_pred := pred_aim_world - ref_muzzle
+					var perp := Vector2(-to_pred.y, to_pred.x).normalized() if to_pred.length_squared() > 1.0 else Vector2.RIGHT
+					var ph := float(w.get("tc_phase", 0.37))
+					var w_freq := maxf(float(tc.wander_freq_hz), 0.2) * TAU
+					var osc := 0.62 * sin(_tc_time * w_freq + ph) + 0.38 * sin(_tc_time * w_freq * 1.61803 + ph * 2.13)
+					noisy_aim_world = pred_aim_world + perp * (osc * wander_m * ppm)
+
+				var to_aim := noisy_aim_world - ref_muzzle
+				if to_aim.length_squared() > 1.0:
+					var desired_world_rot := to_aim.angle() + PI * 0.5
+					desired_local_rot = wrapf(desired_world_rot - mod_node.global_rotation, -PI, PI)
+					if arc_deg < 359.0:
+						var half_arc_rad := deg_to_rad(arc_deg * 0.5)
+						desired_local_rot = clampf(desired_local_rot, -half_arc_rad, half_arc_rad)
+
+				_tc_locked_module_name = str(aim_info.get("name", "HULL"))
+				_tc_active_aim_world = noisy_aim_world
+				if not registered_reticle and fx != null and fx.has_method("register_target_lock"):
+					registered_reticle = true
+					fx.register_target_lock(
+						noisy_aim_world,
+						locked_target.global_position,
+						int(tc.tech_tier),
+						_tc_locked_module_name if bool(tc.smart_submodule_targeting) else "",
+						tc.reticle_color
+					)
+
+				# Check auto-fire alignment & clear range/LOS
+				var weapon_range_px := (
+					maxf(float(wp.max_range_m), 10.0) * ppm
+					if is_thermal
+					else maxf(float(tc.lock_range_m), 20.0) * ppm
+				)
+				var err_pre := absf(wrapf(desired_local_rot - cur_local_rot, -PI, PI))
+				var cone_rad := deg_to_rad(maxf(float(tc.auto_fire_cone_deg), 1.0))
+				if targeting_auto_fire and err_pre <= cone_rad and to_aim.length() <= weapon_range_px:
+					# Avoid blindly firing into walls when auto-firing
+					var los_clear := true
+					if space_state != null:
+						var los_q := PhysicsRayQueryParameters2D.create(ref_muzzle, pred_aim_world)
+						los_q.collide_with_areas = false
+						los_q.collide_with_bodies = true
+						los_q.exclude = [get_rid()]
+						var los_hit := space_state.intersect_ray(los_q)
+						if not los_hit.is_empty():
+							var col_obj: Object = los_hit.get("collider", null)
+							if col_obj is StaticBody2D:
+								los_clear = false
+					tc_wants_auto_fire = los_clear
+
+			var max_step := maxf(float(wp.turret_turn_rate_rad_s) * slew_mult, 2.0) * delta
+			var err := wrapf(desired_local_rot - cur_local_rot, -PI, PI)
+			cur_local_rot = wrapf(cur_local_rot + clampf(err, -max_step, max_step), -PI, PI)
+		else:
+			cur_local_rot = 0.0
+		w["local_aim_angle"] = cur_local_rot
+		if is_instance_valid(pivot):
+			pivot.rotation = cur_local_rot
+
+		var effective_fire := fire_pressed or tc_wants_auto_fire
+
+		# Decay transient muzzle flash
+		var fl_t: float = float(w.get("flash_timer", 0.0))
+		if fl_t > 0.0:
+			fl_t = maxf(fl_t - delta, 0.0)
+			w["flash_timer"] = fl_t
+			if is_instance_valid(mflash):
+				mflash.visible = fl_t > 0.0
+
+		var aim_world_rot: float = pivot.global_rotation if is_instance_valid(pivot) else mod_node.global_rotation
+		var aim_dir := Vector2.UP.rotated(aim_world_rot)
+		var muzzle_world: Vector2 = muzzle.global_position if is_instance_valid(muzzle) else (mod_node.global_position + aim_dir * 12.0)
+
+		# 2) Kinetic Autocannon Firing (exact Newtonian recoil, live ammo shedding, 1:1 tracers)
+		if int(wp.weapon_kind) == int(WeaponPartScript.WeaponKind.KINETIC_AUTOCANNON):
+			var cd: float = maxf(float(w.get("cooldown", 0.0)) - delta, 0.0)
+			w["cooldown"] = cd
+			var ammo: int = int(w.get("ammo_remaining", 0))
+			if effective_fire and cd <= 0.0 and ammo > 0:
+				var shot_interval := 60.0 / maxf(float(wp.fire_rate_rpm), 10.0)
+				w["cooldown"] = shot_interval
+				ammo -= 1
+				w["ammo_remaining"] = ammo
+				var shots: int = int(w.get("shots_fired", 0)) + 1
+				w["shots_fired"] = shots
+				mass_changed = true
+
+				var spread_rad := deg_to_rad(maxf(float(wp.spread_deg), 0.0))
+				var fire_dir := aim_dir.rotated(randf_range(-spread_rad, spread_rad))
+				var v_muzzle_px := float(wp.muzzle_velocity_m_s) * ppm
+				var bullet_vel_px := linear_velocity + fire_dir * v_muzzle_px
+
+				# Exact Newtonian recoil impulse J = m_bullet * v_muzzle * gas_mult at exact hardpoint offset
+				var j_recoil_si := float(wp.bullet_mass_kg) * float(wp.muzzle_velocity_m_s) * maxf(float(wp.recoil_gas_multiplier), 1.0)
+				var j_recoil_px := -fire_dir * (j_recoil_si * ppm)
+				var r_gun_px := muzzle_world - ship_com_world
+				apply_impulse(j_recoil_px, r_gun_px)
+
+				var t_int := maxi(int(wp.tracer_interval), 1)
+				var is_tracer := (shots % t_int == 0)
+				if fx != null and fx.has_method("spawn_bullet"):
+					fx.spawn_bullet(
+						self,
+						muzzle_world,
+						bullet_vel_px,
+						float(wp.bullet_mass_kg),
+						float(wp.module_damage_per_hit),
+						is_tracer,
+						wp.tracer_color
+					)
+
+				w["flash_timer"] = 0.045
+				if is_instance_valid(mflash):
+					mflash.visible = true
+
+		# 3) Thermal Laser Firing (zero recoil/ammo; shares cooling with ship's Main HMS Heat Bus!)
+		elif int(wp.weapon_kind) == int(WeaponPartScript.WeaponKind.THERMAL_LASER):
+			var laser_allowed := effective_fire and (not overburn_locked_out or not has_hms())
+			if laser_allowed:
+				# Dump waste heat into this laser module -> routed into the shared HMS Main Bus!
+				mod_entry["weapon_heat_kw"] = float(mod_entry.get("weapon_heat_kw", 0.0)) + maxf(float(wp.waste_heat_kw), 0.0)
+				var max_range_px := maxf(float(wp.max_range_m), 10.0) * ppm
+				var end_pos := muzzle_world + aim_dir * max_range_px
+				var hit_something := false
+				if space_state != null:
+					var query := PhysicsRayQueryParameters2D.create(muzzle_world, end_pos)
+					query.collide_with_areas = false
+					query.collide_with_bodies = true
+					query.exclude = [get_rid()]
+					var hit := space_state.intersect_ray(query)
+					if not hit.is_empty():
+						hit_something = true
+						end_pos = hit["position"] as Vector2
+						var hit_norm: Vector2 = hit["normal"] as Vector2
+						var collider_obj: Object = hit.get("collider", null)
+						var shape_idx: int = int(hit.get("shape", 0))
+						if collider_obj is RigidBody2D and collider_obj.has_method("apply_laser_heat"):
+							collider_obj.apply_laser_heat(shape_idx, float(wp.beam_power_kw), delta)
+							if fx != null and fx.has_method("spawn_impact_sparks") and randf() < 0.35:
+								fx.spawn_impact_sparks(end_pos, hit_norm, Color(1.0, 0.48, 0.16, 1.0), 2)
+				if fx != null and fx.has_method("register_laser_beam"):
+					fx.register_laser_beam(muzzle_world, end_pos, wp.beam_color, hit_something)
+
+	if mass_changed:
+		_recalculate_mass_and_inertia()
+
+
+func _find_entry_for_shape_index(shape_idx: int) -> Dictionary:
+	var owner_id := shape_find_owner(shape_idx)
+	if owner_id == -1:
+		return {}
+	var col_node := shape_owner_get_owner(owner_id) as Node2D
+	if col_node == null:
+		return {}
+	var part_node: Node2D = _part_collider_map.get(col_node, null)
+	if part_node == null or not is_instance_valid(part_node):
+		return {}
+	return _find_modular_part_entry(part_node)
+
+
+func apply_ballistic_hit(
+	shape_idx: int,
+	hit_world_pos: Vector2,
+	bullet_vel_px: Vector2,
+	bullet_mass_kg: float,
+	damage: float
+) -> Dictionary:
+	if _wreck_drifting_z:
+		return {"hit": false}
+
+	# 1) Exact Newtonian linear & angular momentum transfer at the hit point
+	var ship_com_world := global_transform * center_of_mass
+	var r_px := hit_world_pos - ship_com_world
+	var v_point := linear_velocity + Vector2(-angular_velocity * r_px.y, angular_velocity * r_px.x)
+	var rel_vel_px := bullet_vel_px - v_point
+	apply_impulse(rel_vel_px * maxf(bullet_mass_kg, 0.0), r_px)
+
+	# 2) Per-module structural HP deduction & breakapart on zero HP
+	var entry := _find_entry_for_shape_index(shape_idx)
+	if entry.is_empty():
+		return {"hit": true, "module": "", "destroyed": false}
+
+	var cur_hp: float = maxf(float(entry.get("hp", 80.0)) - maxf(damage, 0.0), 0.0)
+	entry["hp"] = cur_hp
+	entry["hit_flash_timer"] = 0.10
+	_update_module_thermal_glow(entry)
+
+	var mod_name := str(entry.get("name", ""))
+	var role: int = int(entry.get("role", ShipModuleScript.ModuleRole.STRUCTURE))
+	var destroyed := false
+
+	if cur_hp <= 0.0 and destruction_enabled:
+		destroyed = true
+		var part_node: Node2D = entry["node"]
+		var part_id := part_node.get_instance_id()
+		if not _pending_detach_ids.has(part_id):
+			_pending_detach_ids[part_id] = true
+			var ppm := maxf(pixels_per_meter, 0.001)
+			var props := _compute_module_mass_and_inertia(entry)
+			var part_com_world := global_transform * ((props["com_ship_m"] as Vector2) * ppm)
+			var r_part_px := part_com_world - ship_com_world
+			var v_part := linear_velocity + Vector2(-angular_velocity * r_part_px.y, angular_velocity * r_part_px.x)
+			var kick_dir := rel_vel_px.normalized() if rel_vel_px.length_squared() > 1.0 else Vector2.RIGHT
+			if role == ShipModuleScript.ModuleRole.FUEL_TANK and not is_wrecked:
+				is_wrecked = true
+				controls_locked = true
+				call_deferred("_execute_fatal_wreck", "HULL RUPTURE", 60.0, linear_velocity, angular_velocity, true, true, _spawn_generation)
+			elif role == ShipModuleScript.ModuleRole.TRANSMITTER and not is_wrecked:
+				is_wrecked = true
+				controls_locked = true
+				call_deferred("_execute_fatal_wreck", "SIGNAL LOST", 45.0, linear_velocity, angular_velocity, true, true, _spawn_generation)
+			else:
+				call_deferred("_execute_detach_module", {
+					"spawn_gen": _spawn_generation,
+					"part_node": part_node,
+					"impact_g": 40.0,
+					"impact_speed_m_s": maxf(rel_vel_px.length() / ppm * 0.05, 6.0),
+					"enter_z_immediately": false,
+					"mass": props["mass"],
+					"inertia": props["inertia"],
+					"com_ship_m": props["com_ship_m"],
+					"v_debris_px": v_part + kick_dir * (4.5 * ppm),
+					"w_debris": angular_velocity + randf_range(-3.0, 3.0),
+					"push_normal": kick_dir,
+					"emit_signal": not is_wrecked,
+				})
+
+	return {"hit": true, "module": mod_name, "hp": cur_hp, "destroyed": destroyed}
+
+
+func apply_laser_heat(shape_idx: int, heat_kw: float, _delta: float) -> Dictionary:
+	if _wreck_drifting_z or heat_kw <= 0.0:
+		return {"hit": false}
+	var entry := _find_entry_for_shape_index(shape_idx)
+	if entry.is_empty():
+		return {"hit": false}
+	entry["laser_ext_heat_kw"] = float(entry.get("laser_ext_heat_kw", 0.0)) + heat_kw
+	return {"hit": true, "module": str(entry.get("name", "")), "temp_c": float(entry.get("temp_c", 20.0))}
 
 
 func _update_telemetry() -> void:

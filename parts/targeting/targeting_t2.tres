@@ -1,0 +1,20 @@
+[gd_resource type="Resource" script_class="TargetingComputerPart" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://parts/targeting_computer_part.gd" id="1_script"]
+
+[resource]
+script = ExtResource("1_script")
+part_name = "Ballistic FCS Mk.II"
+size_class = 3
+tech_tier = 2
+mass_kg = 9.0
+description = "Mid-tier ballistic fire-control computer (~75% hit rate). Solid velocity lead prediction on center-mass."
+lock_range_m = 170.0
+wander_radius_m = 1.22
+wander_freq_hz = 1.45
+lead_accuracy = 0.80
+slew_multiplier = 1.05
+auto_fire_cone_deg = 4.5
+smart_submodule_targeting = false
+accuracy_label = "~75% Hit"
+reticle_color = Color(0.38, 0.86, 1.0, 0.90)
