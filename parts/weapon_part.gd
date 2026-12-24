@@ -26,9 +26,8 @@ enum MountStyle {
 @export var weapon_kind: WeaponKind = WeaponKind.KINETIC_AUTOCANNON
 @export var mount_style: MountStyle = MountStyle.FIXED
 ## Maximum aiming arc from forward in degrees (0 = Fixed Dumbfire, 360 = Full Turret).
+## Turret swivel speed is owned by the installed Targeting System (manual fallback when none is equipped).
 @export_range(0.0, 360.0, 5.0) var firing_arc_deg: float = 0.0
-## Turret servo rotation speed (rad/s) when mount_style == TURRET.
-@export var turret_turn_rate_rad_s: float = 16.0
 
 @export_group("Kinetic Ballistics")
 @export var fire_rate_rpm: float = 480.0
@@ -45,7 +44,7 @@ enum MountStyle {
 @export var tracer_interval: int = 1
 ## Per-hit structural damage dealt to the struck enemy module's HP.
 @export var module_damage_per_hit: float = 22.0
-## Natural angular dispersion (degrees half-cone).
+## Kinetic bullet grouping precision (half-angle dispersion cone in degrees; tightens on higher-tier kinetic guns).
 @export var spread_deg: float = 0.65
 @export var tracer_color: Color = Color(1.0, 0.86, 0.34, 1.0)
 

@@ -4,16 +4,17 @@
 
 [resource]
 script = ExtResource("1_script")
-part_name = "Tactical Core Mk.IV"
+part_name = "Tactical Targeting System Mk.IV"
 size_class = 3
 tech_tier = 4
 mass_kg = 6.0
-description = "Apex tactical fire-control (~100% accuracy + smart module sniping). Kinetic targets Transmitter > Engine > Tank; Lasers target Transmitter > Tank and avoid the high-heat Main Engine."
+description = "Apex targeting system (~100% accuracy, zero bus drift + smart sub-module sniping). Delivers exact uniform coordinates to all turrets."
 lock_range_m = 245.0
 wander_radius_m = 0.0
+bus_jitter_m = 0.0
 wander_freq_hz = 2.2
 lead_accuracy = 1.0
-slew_multiplier = 1.70
+turret_turn_rate_rad_s = 30.0
 auto_fire_cone_deg = 1.4
 smart_submodule_targeting = true
 accuracy_label = "~100% + Smart"

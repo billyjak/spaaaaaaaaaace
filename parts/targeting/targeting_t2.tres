@@ -4,16 +4,17 @@
 
 [resource]
 script = ExtResource("1_script")
-part_name = "Ballistic FCS Mk.II"
+part_name = "Ballistic Targeting System Mk.II"
 size_class = 3
 tech_tier = 2
 mass_kg = 9.0
-description = "Mid-tier ballistic fire-control computer (~75% hit rate). Solid velocity lead prediction on center-mass."
+description = "Mid-tier targeting system (~75% hit rate). Solid velocity lead prediction and cleaner data bus precision across mounted turrets."
 lock_range_m = 170.0
-wander_radius_m = 1.22
+wander_radius_m = 1.18
+bus_jitter_m = 0.72
 wander_freq_hz = 1.45
 lead_accuracy = 0.80
-slew_multiplier = 1.05
+turret_turn_rate_rad_s = 16.0
 auto_fire_cone_deg = 4.5
 smart_submodule_targeting = false
 accuracy_label = "~75% Hit"

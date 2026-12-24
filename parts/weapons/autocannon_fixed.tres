@@ -14,7 +14,6 @@ visual_scene = ExtResource("2_vis")
 weapon_kind = 0
 mount_style = 0
 firing_arc_deg = 0.0
-turret_turn_rate_rad_s = 0.0
 shear_g_limit = 16.0
 max_temp_c = 420.0
 hms_tap_fraction = 0.5

@@ -4,16 +4,17 @@
 
 [resource]
 script = ExtResource("1_script")
-part_name = "Precision Gyro FCS Mk.III"
+part_name = "Precision Targeting System Mk.III"
 size_class = 3
 tech_tier = 3
 mass_kg = 7.0
-description = "High-precision gyro-stabilized fire control (~95% hit rate). Tight quadratic lead prediction on target hull."
+description = "High-precision gyro-stabilized targeting system (~95% hit rate). Tight quadratic lead prediction and clean uniform bus feeds."
 lock_range_m = 205.0
-wander_radius_m = 0.86
+wander_radius_m = 0.85
+bus_jitter_m = 0.38
 wander_freq_hz = 1.85
 lead_accuracy = 0.98
-slew_multiplier = 1.30
+turret_turn_rate_rad_s = 22.0
 auto_fire_cone_deg = 2.4
 smart_submodule_targeting = false
 accuracy_label = "~95% Hit"

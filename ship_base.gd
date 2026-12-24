@@ -3412,13 +3412,14 @@ func _step_weapons(delta: float, fire_pressed: bool, aim_stick: Vector2) -> void
 		var mflash: CanvasItem = w.get("muzzle_flash", null) as CanvasItem
 		var is_thermal := int(wp.weapon_kind) == int(WeaponPartScript.WeaponKind.THERMAL_LASER)
 
-		# 1) Aim Fixed vs. Turret BarrelPivot (Manual R-Stick overrides Targeting Computer)
+		# 1) Aim Fixed vs. Turret BarrelPivot (Manual R-Stick overrides Targeting System)
 		var arc_deg: float = float(w.get("firing_arc_deg", 0.0))
 		var cur_local_rot: float = float(w.get("local_aim_angle", 0.0))
 		var tc_wants_auto_fire := false
 		if arc_deg > 1.0:
 			var desired_local_rot := 0.0
-			var slew_mult := 1.0
+			# Integrated Targeting System owns turret swivel speed; fallback to modest manual rate when none equipped
+			var turn_rate_rad_s := maxf(float(tc.turret_turn_rate_rad_s), 2.0) if tc != null else 14.0
 			if manual_override:
 				# Single true circular (radial) deadzone on raw stick vector — zero cardinal axis snapping
 				var desired_world_rot := aim_stick.angle() + PI * 0.5
@@ -3427,7 +3428,6 @@ func _step_weapons(delta: float, fire_pressed: bool, aim_stick: Vector2) -> void
 					var half_arc_rad := deg_to_rad(arc_deg * 0.5)
 					desired_local_rot = clampf(desired_local_rot, -half_arc_rad, half_arc_rad)
 			elif tc != null and locked_target != null and is_instance_valid(locked_target):
-				slew_mult = maxf(float(tc.slew_multiplier), 0.25)
 				var ref_muzzle: Vector2 = muzzle.global_position if is_instance_valid(muzzle) else mod_node.global_position
 				var aim_info: Dictionary
 				if bool(tc.smart_submodule_targeting) and locked_target.has_method("get_priority_target_module"):
@@ -3456,18 +3456,28 @@ func _step_weapons(delta: float, fire_pressed: bool, aim_stick: Vector2) -> void
 				var pred_offset := mod_offset_world.rotated(locked_target.angular_velocity * t_lead)
 				var pred_aim_world := pred_ship_pos + pred_offset
 
-				# Apply smooth PID tracking wander for T1..T3 (0.0 m for apex T4!)
+				# Accuracy vs. Precision Targeting System pipeline (zero mechanical mount wobble!):
+				#   1) Shared central-computer tracking accuracy (`wander_radius_m`, shared across all guns & shown on HUD pip)
+				#   2) Per-gun data-bus transmission precision (`bus_jitter_m`, noisy scatter on T1 -> 0.0 on T4)
+				#   (Kinetic bullet grouping precision is owned solely by `wp.spread_deg`; lasers have zero spread!)
 				var wander_m := maxf(float(tc.wander_radius_m), 0.0)
-				var noisy_aim_world := pred_aim_world
+				var bus_m := maxf(float(tc.bus_jitter_m), 0.0)
+				var to_pred := pred_aim_world - ref_muzzle
+				var perp := Vector2(-to_pred.y, to_pred.x).normalized() if to_pred.length_squared() > 1.0 else Vector2.RIGHT
+				var w_freq := maxf(float(tc.wander_freq_hz), 0.2) * TAU
+				var shared_aim_world := pred_aim_world
 				if wander_m > 0.001:
-					var to_pred := pred_aim_world - ref_muzzle
-					var perp := Vector2(-to_pred.y, to_pred.x).normalized() if to_pred.length_squared() > 1.0 else Vector2.RIGHT
-					var ph := float(w.get("tc_phase", 0.37))
-					var w_freq := maxf(float(tc.wander_freq_hz), 0.2) * TAU
-					var osc := 0.62 * sin(_tc_time * w_freq + ph) + 0.38 * sin(_tc_time * w_freq * 1.61803 + ph * 2.13)
-					noisy_aim_world = pred_aim_world + perp * (osc * wander_m * ppm)
+					var shared_osc := 0.62 * sin(_tc_time * w_freq + 0.37) + 0.38 * sin(_tc_time * w_freq * 1.61803 + 0.79)
+					shared_aim_world = pred_aim_world + perp * (shared_osc * wander_m * ppm)
 
-				var to_aim := noisy_aim_world - ref_muzzle
+				var gun_aim_world := shared_aim_world
+				if bus_m > 0.001:
+					var ph := float(w.get("tc_phase", 0.37))
+					var bus_freq := w_freq * 1.27
+					var bus_osc := 0.60 * sin(_tc_time * bus_freq + ph * 1.7) + 0.40 * sin(_tc_time * bus_freq * 1.41421 + ph * 2.9)
+					gun_aim_world = shared_aim_world + perp * (bus_osc * bus_m * ppm)
+
+				var to_aim := gun_aim_world - ref_muzzle
 				if to_aim.length_squared() > 1.0:
 					var desired_world_rot := to_aim.angle() + PI * 0.5
 					desired_local_rot = wrapf(desired_world_rot - mod_node.global_rotation, -PI, PI)
@@ -3476,11 +3486,11 @@ func _step_weapons(delta: float, fire_pressed: bool, aim_stick: Vector2) -> void
 						desired_local_rot = clampf(desired_local_rot, -half_arc_rad, half_arc_rad)
 
 				_tc_locked_module_name = str(aim_info.get("name", "HULL"))
-				_tc_active_aim_world = noisy_aim_world
+				_tc_active_aim_world = shared_aim_world
 				if not registered_reticle and fx != null and fx.has_method("register_target_lock"):
 					registered_reticle = true
 					fx.register_target_lock(
-						noisy_aim_world,
+						shared_aim_world,
 						locked_target.global_position,
 						int(tc.tech_tier),
 						_tc_locked_module_name if bool(tc.smart_submodule_targeting) else "",
@@ -3510,7 +3520,7 @@ func _step_weapons(delta: float, fire_pressed: bool, aim_stick: Vector2) -> void
 								los_clear = false
 					tc_wants_auto_fire = los_clear
 
-			var max_step := maxf(float(wp.turret_turn_rate_rad_s) * slew_mult, 2.0) * delta
+			var max_step := turn_rate_rad_s * delta
 			var err := wrapf(desired_local_rot - cur_local_rot, -PI, PI)
 			cur_local_rot = wrapf(cur_local_rot + clampf(err, -max_step, max_step), -PI, PI)
 		else:

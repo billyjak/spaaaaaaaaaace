@@ -4,16 +4,17 @@
 
 [resource]
 script = ExtResource("1_script")
-part_name = "Optical Tracker Mk.I"
+part_name = "Optical Targeting System Mk.I"
 size_class = 3
 tech_tier = 1
 mass_kg = 12.0
-description = "Budget optical turret tracker (~35% hit rate). Sloppy PID hunt and minimal lead prediction, center-mass only."
+description = "Budget targeting system (~35% hit rate). Low tracking accuracy and noisy per-gun bus delivery cause wide scatter across multi-gun rigs."
 lock_range_m = 135.0
-wander_radius_m = 2.95
+wander_radius_m = 2.70
+bus_jitter_m = 1.85
 wander_freq_hz = 1.15
 lead_accuracy = 0.25
-slew_multiplier = 0.78
+turret_turn_rate_rad_s = 11.0
 auto_fire_cone_deg = 8.0
 smart_submodule_targeting = false
 accuracy_label = "~35% Hit"
